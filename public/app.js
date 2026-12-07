@@ -47,6 +47,10 @@ function applyPassport(p) {
   $('anchorSub').textContent = p.anchor_type;
   $('mandateMain').textContent = p.mandate_detail;
   $('mandateSub').textContent = p.mandate_scope;
+  $('mandateRemaining').textContent = p.mandate_max_amount != null
+    ? `$${Number(p.mandate_remaining ?? p.mandate_max_amount).toFixed(2)} remaining of $${Number(p.mandate_max_amount).toFixed(2)} · $${Number(p.mandate_spent || 0).toFixed(2)} spent`
+    : 'No amount cap · spent so far: $' + Number(p.mandate_spent || 0).toFixed(2);
+  $('revocationStatus').textContent = p.revoked_at ? `Revoked at ${new Date(p.revoked_at).toLocaleString()} — verification will fail` : 'Not revoked · verification can pass';
   $('expiresAt').textContent = new Date(p.expires_at).toLocaleDateString();
   $('fingerprint').textContent = p.fingerprint.slice(0, 32) + ' · ' + p.fingerprint.slice(32, 48) + ' · ' + p.fingerprint.slice(48, 64);
   $('mrz').textContent = `P<SELF<${p.holder.toUpperCase()}<<${p.role.toUpperCase().replace(/ /g, '-')}  ${p.passport_no}<<POPPY-KEYREG<<AP2-SIGNED<<DAILY-ATTESTED`;
@@ -75,6 +79,16 @@ async function createReceipt() {
     $('rIssued').textContent = new Date(currentReceipt.created_at).toLocaleString();
     $('rAction').textContent = currentReceipt.action;
     $('rMerchant').textContent = currentReceipt.merchant;
+    // Refresh mandate remaining / revocation status from the server,
+    // without resetting the receipt just created.
+    try {
+      const fresh = await api(`/api/passports/${current.id}`);
+      Object.assign(current, fresh);
+      $('mandateRemaining').textContent = fresh.mandate_max_amount != null
+        ? `$${Number(fresh.mandate_remaining ?? fresh.mandate_max_amount).toFixed(2)} remaining of $${Number(fresh.mandate_max_amount).toFixed(2)} · $${Number(fresh.mandate_spent || 0).toFixed(2)} spent`
+        : 'No amount cap · spent so far: $' + Number(fresh.mandate_spent || 0).toFixed(2);
+      $('revocationStatus').textContent = fresh.revoked_at ? `Revoked at ${new Date(fresh.revoked_at).toLocaleString()} — verification will fail` : 'Not revoked · verification can pass';
+    } catch {}
     clearVerdict();
   } catch (e) { $('verifyNote').textContent = 'Receipt failed: ' + e.message; }
 }
