@@ -32,12 +32,17 @@ function requireApiKey(req, res, next) {
   if (keys.length === 0) return next();
   const supplied = req.get('X-API-Key');
   if (!supplied) {
+    // Log the failure (IP + path only) — never log the key itself.
+    console.warn(`[auth] missing_api_key ip=${req.ip || 'unknown'} path=${req.path}`);
     return res.status(401).json({
       error: 'missing_api_key',
       detail: 'This server requires an API key. Send it as the X-API-Key header.',
     });
   }
   if (!keys.some((k) => keyMatches(supplied, k))) {
+    // Log only a fingerprint of the wrong key, never the key value.
+    const fp = crypto.createHash('sha256').update(supplied).digest('hex').slice(0, 12);
+    console.warn(`[auth] invalid_api_key ip=${req.ip || 'unknown'} path=${req.path} key_fp=${fp}`);
     return res.status(403).json({
       error: 'invalid_api_key',
       detail: 'The X-API-Key header does not match any configured key.',
