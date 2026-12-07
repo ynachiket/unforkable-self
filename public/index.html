@@ -125,10 +125,19 @@
       <p class="tamper-note">Try it: create a receipt, edit the amount above, then run verification again. Step 4 fails — a forged receipt can't pass, because its hash no longer matches the seal. Or click Revoke below and watch verification fail on revocation.</p>
       <div class="btnrow">
         <button class="btn btn-ghost" id="revokeBtn" type="button">Revoke this passport (demo)</button>
+        <button class="btn btn-ghost" id="renewBtn" type="button">Renew 1 year</button>
         <button class="btn btn-ghost" id="unrevokeBtn" type="button" disabled>Restore (reload page to re-seed)</button>
       </div>
     </section>
   </div>
+
+  <section class="panel" id="activity" aria-label="Recent verification activity">
+    <span class="label">Recent activity · GET /api/audit</span>
+    <h2 style="margin-top:6px">Every check, on the record</h2>
+    <p style="color:var(--muted);line-height:1.55">Each verification — pass or fail — is written to the audit trail, with its verdict and reason. No keys or payloads are stored, just the outcome. <span id="auditSummary">—</span></p>
+    <div id="auditList" style="margin-top:12px"></div>
+    <div class="btnrow"><button class="btn btn-ghost" id="refreshAudit" type="button">Refresh activity</button></div>
+  </section>
 
   <section class="panel anchors" id="issue" aria-label="Issue a passport">
     <span class="label">Issue a passport · POST /api/passports</span>
