@@ -9,6 +9,10 @@ One person. One agent. One passport that proves — cryptographically — that a
 - **Issue passports** with a real Ed25519 keypair, holder, attestor, anchor, mandate (max amount + scope), expiry, and revocation
 - **Verify in <100ms** via `POST /api/verify` — signature, mandate, expiry, revocation, receipt integrity
 - **Signed receipts** via `POST /api/receipts` — AP2-style, SHA-256, Ed25519 signature, downloadable as JSON. Edit the amount and verification fails.
+- **Audit trail** via `GET /api/audit` — every verification attempt is recorded (verdict, reason, elapsed_ms) with totals; receipts carry a `verified_count` that only successful verifications bump.
+- **Renewal** via `POST /api/passports/:id/renew` — extend a passport's expiry by days or to a new date. Expired (not revoked) passports can be renewed back to life; revoked ones cannot.
+- **One-command demo** — `npm run demo` spins up a fresh temp DB and walks the whole story: receipt → VERIFIED → tampered amount → FAILED → audit → renew.
+- **Nuitée Alpha prep** — `npm run alpha:seed` creates 10 fictional test travellers (cohort `alpha`, own Ed25519 passports, $1,500 hotel-stay mandate), kept out of the default demo listing; `npm run alpha:cycle` walks one full test stay — book → pay → modify → cancel — each step a signed receipt under one `booking_ref`, each verified through `POST /api/verify`. Runbook: [`docs/ALPHA.md`](docs/ALPHA.md).
 - **Four illustrative personas** seeded on first run — Maya №002, Jay №003, Priya №004, Dario №005. No real person's passport is included.
 
 ## Quick start
@@ -23,6 +27,30 @@ Port: `3000` by default, or `PORT=8080 npm start`.
 
 Data is stored in SQLite at `data/unforkable.db` (created on first run, gitignored). Delete that file to re-seed the four personas with fresh keys.
 
+## Demo
+
+```bash
+npm run demo
+```
+
+Runs the whole story against a fresh temp DB and prints each step: health → signed receipt for Maya ($189.99) → verify → **VERIFIED** → tamper the amount to $999 → verify → **FAILED / receipt_integrity** → receipt `verified_count` → audit trail → renew. Exits 0 only if every check holds.
+
+## Nuitée Alpha (sandbox prep)
+
+```bash
+npm run alpha:seed    # 10 fictional test travellers (alpha-01…alpha-10), idempotent
+npm run alpha:cycle   # one test stay: book → pay → modify → cancel, each verified
+```
+
+The seed adds the travellers to the server's DB (`data/unforkable.db` by default,
+or `DB_PATH`) in cohort `alpha` — separate from the four demo personas, excluded
+from the default `GET /api/passports` listing unless `?cohort=alpha` or
+`?cohort=all` is passed. The cycle runs against a fresh temp DB and prints each
+step: 14 passports → default listing still 4 demo personas → four signed
+receipts under booking `ALPHA-BKG-001` → each **VERIFIED** in <100ms → tampered
+cancel receipt → **FAILED / receipt_integrity** → audit trail. Full runbook,
+success measures, and what's not included: [`docs/ALPHA.md`](docs/ALPHA.md).
+
 ## Deploy
 
 The image is Node 24 slim, `npm ci --omit=dev`, no dev dependencies, and runs as the `node` user. SQLite lives in `/app/data` — mount a volume there, or the seeded personas are re-created with fresh keys on every restart.
@@ -33,6 +61,7 @@ The image is Node 24 slim, `npm ci --omit=dev`, no dev dependencies, and runs as
 |---|---|---|
 | `DEMO_SIGNING` | `0` (default) | Demo signing must stay off in production — keys must live on the holder's device |
 | `RATE_LIMIT_MAX` | `60` (default, per IP per minute) | Limits `/api/verify` and `/api/receipts`; raise only if a trusted partner needs more |
+| `PER_PASSPORT_RATE_LIMIT_MAX` | `10` (default, per passport per minute) | Shared cap on receipt creation + verify attempts for one passport, across endpoints; a busy passport never blocks the others |
 | `API_KEYS` | **set in production** (comma-separated) | When set, every `POST /api/*` route requires a matching `X-API-Key` header; unset = local/demo mode, open. See Auth below |
 | `PORT` | set by the platform, or `3000` | The server listens on `PORT` |
 | `DB_PATH` | `/app/data/unforkable.db` | Inside Docker; locally it defaults to `data/unforkable.db` |
@@ -112,13 +141,16 @@ Full docs: [`docs/API.md`](docs/API.md)
 | `GET` | `/api/passports/:id` | One passport |
 | `POST` | `/api/passports` | Issue a passport (generates Ed25519 keypair) |
 | `POST` | `/api/passports/:id/revoke` | Revoke a passport |
+| `POST` | `/api/passports/:id/renew` | Renew a passport — body `{ "expires_days": 365 }` or `{ "expires_at": "<ISO date>" }`. Revoked passports return `422 revoked` |
 | `POST` | `/api/passports/:id/sign` | **Demo only, gated:** sign a payload — only when `DEMO_SIGNING=1`, otherwise 403 |
 | `POST` | `/api/receipts` | Create an AP2-style signed receipt — rate-limited, validated |
-| `GET` | `/api/receipts/:id` | One receipt |
+| `GET` | `/api/receipts/:id` | One receipt — includes `verified_count` |
 | `GET` | `/api/receipts?passport_id=…` | Receipts for a passport |
-| `POST` | `/api/verify` | Verify a passport / receipt — `VERIFIED` or `FAILED` with a reason — rate-limited, validated |
+| `GET` | `/api/passports/:id/export` | Export bundle for a verifier — public passport + all receipts + their verification status, read-only |
+| `GET` | `/api/audit?limit=20` | Recent verification attempts with `{ total, verified, failed }` — no keys or payloads stored |
+| `POST` | `/api/verify` | Verify a passport / receipt — `VERIFIED` or `FAILED` with a reason — rate-limited, validated, and recorded in the audit trail |
 
-Rate limiting: `/api/verify` and `/api/receipts` are limited to 60 requests/minute per IP by default (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` env). Over the limit returns `429 rate_limited` with a `Retry-After` header. Invalid input returns `400 invalid_input` with a clear detail message.
+Rate limiting: `/api/verify` and `/api/receipts` are limited twice — 60 requests/minute per IP per endpoint by default (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` env), plus 10 receipt-creation + verify attempts per minute per passport by default (`PER_PASSPORT_RATE_LIMIT_MAX` / `PER_PASSPORT_RATE_LIMIT_WINDOW_MS`), shared across both endpoints. Over either limit returns `429 rate_limited` with a `scope` of `global` or `per_passport` and a `Retry-After` header. Invalid input returns `400 invalid_input` with a clear detail message.
 
 Auth: when `API_KEYS` is set, every `POST /api/*` route requires a matching `X-API-Key` header — missing → `401 missing_api_key`, wrong → `403 invalid_api_key`. `GET` routes stay public. See the Auth section in the README.
 
@@ -161,7 +193,7 @@ curl -s -X POST http://localhost:3000/api/verify \
 npm test
 ```
 
-Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), validation + rate limiting (400 on bad input, 429 after the limit), and auth (open when `API_KEYS` is unset, `401 missing_api_key` / `403 invalid_api_key` when set, correct key works, GETs stay public).
+Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), validation + rate limiting (400 on bad input, 429 after the limit), auth (open when `API_KEYS` is unset, `401 missing_api_key` / `403 invalid_api_key` when set, correct key works, GETs stay public), audit trail (attempts recorded, `verified_count` only on success, failed lookups logged), renewal (extend by days or date, expired passports revived, revoked passports rejected), the Nuitée Alpha seed + booking cycle (10 alpha travellers, idempotent seed, demo personas untouched, alpha excluded from the default listing, book → pay → modify → cancel all verify, tampering one fails, legacy receipts without `booking_ref` still verify), and the demo script (`npm run demo` prints VERIFIED then FAILED and exits 0).
 
 ## Project layout
 
@@ -169,24 +201,36 @@ Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandat
 Dockerfile      Node 24 slim image, data volume at /app/data, DEMO_SIGNING=0
 .dockerignore   Keeps node_modules, data, .git, tests out of the image
 .env.example    Env template — API_KEYS, DEMO_SIGNING, RATE_LIMIT_MAX (no real keys)
+scripts/
+  demo.js       One-command demo: receipt → VERIFIED → tamper → FAILED → audit → renew
+  seed-alpha.js Nuitée Alpha seed: 10 fictional test travellers (cohort 'alpha'), idempotent
+  alpha-cycle.js Nuitée Alpha booking cycle: book → pay → modify → cancel, each verified
 src/
   server.js     Express app, static frontend, API routes
-  auth.js       Optional API-key auth (API_KEYS env, X-API-Key header)
-  db.js         SQLite (node:sqlite) — passports, receipts
+  alpha.js      Nuitée Alpha travellers + idempotent seed + the test-stay cycle definition
+  auth.js       Optional API-key auth (API_KEYS env, X-API-Key header); failures logged without the key
+  audit.js      Audit trail: record + list verification attempts
+  db.js         SQLite (node:sqlite) — passports, receipts, verify_attempts
   crypto.js     Ed25519 keys, canonical payload, SHA-256, sign/verify
   seed.js       The four illustrative personas
   verify.js     Verification logic (signature, mandate, expiry, revocation, receipt)
 public/
-  index.html    Frontend — persona switcher, passport card, verification, receipts
-  app.js        Frontend logic — talks to /api/*, API-key box in sessionStorage
+  index.html    Frontend — persona switcher, passport card, verification, receipts, recent activity
+  app.js        Frontend logic — talks to /api/*, API-key box in sessionStorage, renew + audit refresh
   styles.css    Reused from the Phase 0 prototype
 test/
   crypto.test.js
   verify.test.js
   api.test.js
   auth.test.js
+  audit-renew.test.js
+  per-passport-rate-limit.test.js
+  export.test.js
+  alpha.test.js
+  demo.test.js
 docs/
   API.md
+  ALPHA.md      Nuitée Alpha runbook — sandbox setup, the booking cycle, success measures
 ```
 
 ## Security notes — read before production
@@ -195,7 +239,7 @@ docs/
 - `/api/passports/:id/sign` is gated behind `DEMO_SIGNING=1` (default off). With the flag off it returns `403 demo_signing_disabled`. Remove it in production.
 - Receipts are signed server-side with the stored key in this build for the same reason. Production: sign client-side.
 - **API-key auth (optional, off by default):** set `API_KEYS` (comma-separated) and every `POST /api/*` route requires a matching `X-API-Key` header — missing → `401 missing_api_key`, wrong → `403 invalid_api_key`. `GET` routes stay public. If `API_KEYS` is unset the API stays open (local/demo mode) and the server logs a warning on startup — set it before any public deploy. Keys are compared in constant time (SHA-256 + `timingSafeEqual`). The frontend offers a key box that keeps the key in that tab's `sessionStorage` only.
-- `/api/verify` and `/api/receipts` are rate-limited (60/min/IP by default) and validate all input, returning clear `400 invalid_input` / `429 rate_limited` errors.
+- `/api/verify` and `/api/receipts` are rate-limited twice — 60/min/IP per endpoint by default, plus 10/min per passport across both endpoints — and validate all input, returning clear `400 invalid_input` / `429 rate_limited` errors (`scope: global | per_passport`).
 - CI: GitHub Actions runs `npm test` on push / PR to `main`, Node 24 (`.github/workflows/ci.yml`).
 
 ## Roadmap
