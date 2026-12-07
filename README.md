@@ -23,6 +23,67 @@ Port: `3000` by default, or `PORT=8080 npm start`.
 
 Data is stored in SQLite at `data/unforkable.db` (created on first run, gitignored). Delete that file to re-seed the four personas with fresh keys.
 
+## Deploy
+
+The image is Node 24 slim, `npm ci --omit=dev`, no dev dependencies, and runs as the `node` user. SQLite lives in `/app/data` — mount a volume there, or the seeded personas are re-created with fresh keys on every restart.
+
+**Production env — set these explicitly:**
+
+| Variable | Production value | Why |
+|---|---|---|
+| `DEMO_SIGNING` | `0` (default) | Demo signing must stay off in production — keys must live on the holder's device |
+| `RATE_LIMIT_MAX` | `60` (default, per IP per minute) | Limits `/api/verify` and `/api/receipts`; raise only if a trusted partner needs more |
+| `PORT` | set by the platform, or `3000` | The server listens on `PORT` |
+| `DB_PATH` | `/app/data/unforkable.db` | Inside Docker; locally it defaults to `data/unforkable.db` |
+
+### Docker
+
+```bash
+docker build -t unforkable-self .
+docker run -d --name unforkable-self \
+  -p 3000:3000 \
+  -v unforkable-data:/app/data \
+  -e DEMO_SIGNING=0 \
+  -e RATE_LIMIT_MAX=60 \
+  unforkable-self
+# open http://localhost:3000/api/health
+```
+
+Without `-v`, the container still runs, but passports and receipts are lost when it is removed.
+
+### Render
+
+Render detects the `Dockerfile` automatically:
+
+1. New → Web Service → connect `ynachiket/unforkable-self`
+2. Runtime: **Docker**
+3. Add a persistent disk, mount path `/app/data`
+4. Environment variables: `DEMO_SIGNING=0`, `RATE_LIMIT_MAX=60` (Render sets `PORT` for you)
+
+### Fly.io
+
+```bash
+fly launch --no-deploy   # pick the Dockerfile, do not add a Postgres DB
+fly volumes create unforkable_data --size 1   # 1 GB is plenty for SQLite
+fly deploy
+```
+
+In `fly.toml`, mount the volume at `/app/data` and set:
+
+```toml
+[env]
+  DEMO_SIGNING = "0"
+  RATE_LIMIT_MAX = "60"
+
+[[mounts]]
+  source = "unforkable_data"
+  destination = "/app/data"
+```
+
+Fly sets `PORT` automatically; the server listens on it.
+
+> **Before any public deploy:** add auth to the API. There is none in this build — it is a local / sandbox product. See Security notes below.
+
 ## API
 
 Full docs: [`docs/API.md`](docs/API.md)
@@ -86,6 +147,8 @@ Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandat
 ## Project layout
 
 ```
+Dockerfile      Node 24 slim image, data volume at /app/data, DEMO_SIGNING=0
+.dockerignore   Keeps node_modules, data, .git, tests out of the image
 src/
   server.js     Express app, static frontend, API routes
   db.js         SQLite (node:sqlite) — passports, receipts
