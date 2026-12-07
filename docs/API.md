@@ -30,12 +30,13 @@ Body:
   "mandate_detail": "$250 · groceries only", "expires_days": 365 }
 ```
 Required: `holder`, `attestor`, `anchor_type`, `mandate_scope`.
-Returns `201` with the public passport **plus `private_key` — shown only at issuance**. Save it; it is never returned again.
+Returns `201` with the public passport only — **private keys are never returned**, including at issuance.
 
 ### Revoke — `POST /api/passports/:id/revoke`
 Sets `revoked_at`. Verification after this fails with `revoked`.
 
-### Sign (demo only) — `POST /api/passports/:id/sign`
+### Sign (demo only, gated) — `POST /api/passports/:id/sign`
+Only when `DEMO_SIGNING=1` is set. Default (off) returns `403 demo_signing_disabled`.
 Body: `{ "payload": "string to sign" }` → `{ passport_id, payload, signature }`
 Remove in production — keys must live on the holder's device.
 
@@ -90,3 +91,14 @@ Response — failed (examples):
 - `receipt_integrity` — recomputed SHA-256 does not match the sealed hash (tampered amount/action)
 
 All checks run server-side; `elapsed_ms` is measured in the verify function.
+
+## Rate limiting & validation
+
+`POST /api/verify` and `POST /api/receipts` are rate-limited to 60 requests/minute per IP by default (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS`).
+Over the limit: `429 { error: "rate_limited", retry_after_seconds }` with a `Retry-After` header.
+
+Invalid input: `400 { error: "invalid_input", detail: "…" }`.
+Receipts: `action` must be one of `book, pay, modify, cancel, verify, sell`; `amount` must be a finite number > 0 and <= 1000000; `currency` must be a 3-letter uppercase code; `merchant` max 200 chars.
+Verify: `amount` must be a finite number if supplied; `receipt_id` / `payload` / `signature` must be strings.
+
+Passports returned by `GET /api/passports` and `GET /api/passports/:id` include `mandate_spent`, `mandate_remaining` (null if no amount cap), and `revoked` (boolean), in addition to the public key fields. No endpoint returns a private key.
