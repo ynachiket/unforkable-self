@@ -54,6 +54,8 @@
           <div class="field"><small>Attesting agent</small><div><span id="attestor">—</span> <span id="attestorSub">Re-attests daily</span></div></div>
           <div class="field"><small>Identity anchor</small><div><span id="anchorMain">—</span> <span id="anchorSub"></span></div></div>
           <div class="field"><small>Authorised mandate</small><div><span id="mandateMain">—</span> <span id="mandateSub"></span></div></div>
+          <div class="field"><small>Mandate remaining</small><div><span id="mandateRemaining">—</span></div></div>
+          <div class="field"><small>Revocation</small><div><span id="revocationStatus">—</span></div></div>
           <div class="field"><small>Expires</small><div><span id="expiresAt">—</span></div></div>
           <div class="field wide"><small>Public key fingerprint — SHA-256 of the Ed25519 public key</small>
             <div class="keybox"><code id="fingerprint">—</code><button class="copybtn" id="copyKey" type="button">Copy</button></div>
@@ -120,7 +122,7 @@
   <section class="panel anchors" id="issue" aria-label="Issue a passport">
     <span class="label">Issue a passport · POST /api/passports</span>
     <h2 style="margin-top:6px">Issue your own passport</h2>
-    <p style="color:var(--muted);line-height:1.55">Generates a real Ed25519 keypair on the server. The private key is shown <strong>once</strong>, at issuance — save it. In production, keys live on the holder's device, not the server.</p>
+    <p style="color:var(--muted);line-height:1.55">Generates a real Ed25519 keypair on the server. The private key is <strong>never returned</strong> by the API — not even at issuance. In production, keys live on the holder's device, not the server.</p>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px">
       <label style="font-size:13px">Holder name<br><input id="fHolder" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)" placeholder="e.g. Alex"></label>
       <label style="font-size:13px">Attestor (their agent)<br><input id="fAttestor" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)" placeholder="e.g. Alex's personal agent"></label>
