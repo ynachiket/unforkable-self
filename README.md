@@ -1,0 +1,118 @@
+# The Unforkable Self
+
+Agent Passport verification layer — a fully working backend + frontend, not just a demo page.
+
+One person. One agent. One passport that proves — cryptographically — that an agent acted **for you, with your permission**, and leaves a signed receipt anyone can check and no one can copy.
+
+## What it does
+
+- **Issue passports** with a real Ed25519 keypair, holder, attestor, anchor, mandate (max amount + scope), expiry, and revocation
+- **Verify in <100ms** via `POST /api/verify` — signature, mandate, expiry, revocation, receipt integrity
+- **Signed receipts** via `POST /api/receipts` — AP2-style, SHA-256, Ed25519 signature, downloadable as JSON. Edit the amount and verification fails.
+- **Four illustrative personas** seeded on first run — Maya №002, Jay №003, Priya №004, Dario №005. No real person's passport is included.
+
+## Quick start
+
+```bash
+npm install
+npm start
+# open http://localhost:3000
+```
+
+Port: `3000` by default, or `PORT=8080 npm start`.
+
+Data is stored in SQLite at `data/unforkable.db` (created on first run, gitignored). Delete that file to re-seed the four personas with fresh keys.
+
+## API
+
+Full docs: [`docs/API.md`](docs/API.md)
+
+| Method | Route | What it does |
+|---|---|---|
+| `GET` | `/api/health` | Health + counts |
+| `GET` | `/api/passports` | List passports (public keys only) |
+| `GET` | `/api/passports/:id` | One passport |
+| `POST` | `/api/passports` | Issue a passport (generates Ed25519 keypair) |
+| `POST` | `/api/passports/:id/revoke` | Revoke a passport |
+| `POST` | `/api/passports/:id/sign` | **Demo only:** sign a payload with the stored private key |
+| `POST` | `/api/receipts` | Create an AP2-style signed receipt |
+| `GET` | `/api/receipts/:id` | One receipt |
+| `GET` | `/api/receipts?passport_id=…` | Receipts for a passport |
+| `POST` | `/api/verify` | Verify a passport / receipt — `VERIFIED` or `FAILED` with a reason |
+
+### Verify — example
+
+```bash
+# 1. List passports, pick one (e.g. maya-002)
+curl -s http://localhost:3000/api/passports | python3 -m json.tool
+
+# 2. Create a signed receipt ($189.99, within Maya's $220 mandate)
+curl -s -X POST http://localhost:3000/api/receipts \
+  -H 'Content-Type: application/json' \
+  -d '{"passport_id":"maya-002","action":"book","merchant":"NikeAI demo merchant","amount":189.99,"instruction":"Get me the limited drop — my size only"}'
+
+# 3. Verify that receipt (copy its id from step 2)
+curl -s -X POST http://localhost:3000/api/verify \
+  -H 'Content-Type: application/json' \
+  -d '{"passport_id":"maya-002","receipt_id":"<receipt-id>"}'
+# → {"verdict":"VERIFIED","checks":{...},"elapsed_ms":...}
+
+# 4. Tamper test — verify the same receipt with a changed amount
+curl -s -X POST http://localhost:3000/api/verify \
+  -H 'Content-Type: application/json' \
+  -d '{"passport_id":"maya-002","receipt_id":"<receipt-id>","amount":999}'
+# → {"verdict":"FAILED","reason":"receipt_integrity","detail":"...hash no longer matches..."}
+```
+
+## Personas (seeded, illustrative — not real people)
+
+| Passport | Holder | Anchor | Mandate |
+|---|---|---|---|
+| №002 `maya-002` | Maya, the drop hunter | Work email + bank card | $220, 1 pair per drop |
+| №003 `jay-003` | Jay, pays for the group | Bank + 3 friends vouch | $600 total, $150/person |
+| №004 `priya-004` | Priya, guards her ID | University + ID checked once | $300, write-only ID |
+| №005 `dario-005` | Dario, the indie seller | Business + sales history | Verified buyers only |
+
+## Tests
+
+```bash
+npm test
+```
+
+Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, and a full API integration test (issue → receipt → verify → tamper → revoke).
+
+## Project layout
+
+```
+src/
+  server.js     Express app, static frontend, API routes
+  db.js         SQLite (node:sqlite) — passports, receipts
+  crypto.js     Ed25519 keys, canonical payload, SHA-256, sign/verify
+  seed.js       The four illustrative personas
+  verify.js     Verification logic (signature, mandate, expiry, revocation, receipt)
+public/
+  index.html    Frontend — persona switcher, passport card, verification, receipts
+  app.js        Frontend logic — talks to /api/*
+  styles.css    Reused from the Phase 0 prototype
+test/
+  crypto.test.js
+  verify.test.js
+  api.test.js
+docs/
+  API.md
+```
+
+## Security notes — read before production
+
+- **Private keys are stored in SQLite in this prototype** so the demo can sign. That is demo custody, not production custody. In production, keys live in the holder's device / secure enclave / KMS, and the server only ever sees public keys.
+- `/api/passports/:id/sign` exists only for the demo/tamper test. Remove it in production.
+- Receipts are signed server-side with the stored key in this build for the same reason. Production: sign client-side.
+- No auth on the API in this build — it is a local / sandbox product. Add auth before exposing it publicly.
+
+## Roadmap
+
+Phase 0 prototype → Phase 1 Alpha (Nuitée Connect sandbox, Jan 2027) → Phase 2 Beta → Launch. See the roadmap in the original pitch docs.
+
+## License
+
+MIT

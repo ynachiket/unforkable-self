@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="light dark" />
+<link rel="icon" href="data:," />
+<title>The Unforkable Self — A Passport for Anyone</title>
+<link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <span class="phase"><span class="dot" aria-hidden="true"></span> Phase 0 · Working backend · <span id="healthLine">checking…</span></span>
+    <nav class="top-links" aria-label="Sections">
+      <a href="#passports">Passports</a>
+      <a href="#verify">Verify</a>
+      <a href="#receipt">Signed receipt</a>
+      <a href="#issue">Issue</a>
+      <a href="#roadmap">Roadmap</a>
+    </nav>
+  </div>
+
+  <header class="hero">
+    <h1>The <em>Unforkable</em> Self</h1>
+    <p>One person. One agent. One passport that proves — cryptographically — that an agent acted <strong>for you, with your permission</strong>, and leaves a signed receipt anyone can check and no one can copy. This is the working product, not a mock: passports are real Ed25519 keys in SQLite, verification runs on the server in &lt;100&nbsp;ms.</p>
+  </header>
+
+  <section class="switcher" id="passports" aria-label="Choose a passport to explore">
+    <span class="label">Four passports · Four ordinary lives</span>
+    <h2>Click through — same product, different anchors</h2>
+    <p>Each persona below is illustrative. None of them has a public body of work — and none of them needs one. Pick a passport and the verification and signed receipt below update to match. Data comes from <code class="mono">GET /api/passports</code>.</p>
+    <div class="persona-tabs" role="tablist" aria-label="Passport holders" id="personaTabs"></div>
+  </section>
+
+  <section class="passport-section" aria-label="Selected agent passport">
+    <div class="passport">
+      <div class="p-head">
+        <div class="brand">Agent Passport<b>The Unforkable Self</b></div>
+        <div class="p-no"><small>Passport No.</small><strong id="pNo">—</strong></div>
+      </div>
+      <div class="p-body">
+        <figure class="p-photo">
+          <div class="p-avatar" id="pAvatar">
+            <span class="initials" id="pInitials">?</span>
+            <span class="role" id="pRole">—</span>
+          </div>
+          <div class="seal" aria-hidden="true"><span>Verified</span><b id="sealNo">№ —</b><span>Holder</span></div>
+          <figcaption id="pCaption">ILLUSTRATIVE PERSONA · NO PUBLIC WORK NEEDED</figcaption>
+        </figure>
+        <div class="fields">
+          <div class="field"><small>Holder</small><div><span id="holderName">—</span> <span id="holderSub"></span></div></div>
+          <div class="field"><small>Status</small><div><span class="status-pill" id="statusPill">● —</span></div></div>
+          <div class="field"><small>Attesting agent</small><div><span id="attestor">—</span> <span id="attestorSub">Re-attests daily</span></div></div>
+          <div class="field"><small>Identity anchor</small><div><span id="anchorMain">—</span> <span id="anchorSub"></span></div></div>
+          <div class="field"><small>Authorised mandate</small><div><span id="mandateMain">—</span> <span id="mandateSub"></span></div></div>
+          <div class="field"><small>Expires</small><div><span id="expiresAt">—</span></div></div>
+          <div class="field wide"><small>Public key fingerprint — SHA-256 of the Ed25519 public key</small>
+            <div class="keybox"><code id="fingerprint">—</code><button class="copybtn" id="copyKey" type="button">Copy</button></div>
+          </div>
+        </div>
+      </div>
+      <div class="mrz" id="mrz">—</div>
+    </div>
+  </section>
+
+  <div class="grid2">
+    <section class="panel" id="verify" aria-label="Run a verification">
+      <span class="label">Verification · POST /api/verify</span>
+      <h2 id="verifyTitle">Is this really their agent?</h2>
+      <p>Anyone — a store, a hotel, a bank, a marketplace — can run this check against the server. Four checks, one answer, in under 100&nbsp;ms.</p>
+      <ol class="verify-steps" id="steps">
+        <li data-step><div class="ic">1</div><div><b>Key registration</b><span>Ed25519 public key on file matches the passport.</span></div></li>
+        <li data-step><div class="ic">2</div><div><b>Signature</b><span>Ed25519 signature verifies against that public key.</span></div></li>
+        <li data-step><div class="ic">3</div><div><b>Live attestation</b><span id="step3Text">Agent attested today — not stale or revoked.</span></div></li>
+        <li data-step><div class="ic">4</div><div><b>Receipt integrity</b><span>SHA-256 of the receipt matches the sealed hash.</span></div></li>
+      </ol>
+      <div class="btnrow">
+        <button class="btn btn-primary" id="runVerify" type="button">▶ &nbsp;Run verification</button>
+        <span class="mono" id="timer" style="align-self:center;font-size:13px;color:var(--muted)" aria-live="polite"></span>
+      </div>
+      <div class="verdict" id="verdict" role="status"></div>
+      <p class="tamper-note" id="verifyNote"></p>
+    </section>
+
+    <section class="panel" id="receipt" aria-label="Signed receipt">
+      <span class="label">Signed receipt · POST /api/receipts</span>
+      <h2>One action. One receipt.</h2>
+      <p id="receiptIntro">Create a signed receipt on the server, then change the amount and re-verify — the signature breaks.</p>
+      <div class="receipt" id="receiptCard">
+        <div class="r-head"><b>AP2 · SIGNED RECEIPT</b><span id="receiptId">—</span></div>
+        <div class="r-row"><span>Holder</span><span id="rHolder">—</span></div>
+        <div class="r-row"><span>Agent</span><span id="rAgent">—</span></div>
+        <div class="r-row"><span>Instruction</span><span id="rInstruction">—</span></div>
+        <div class="r-row"><span>Action</span><span id="rAction">—</span></div>
+        <div class="r-row"><span>Merchant</span><span id="rMerchant">—</span></div>
+        <div class="r-row"><span>Amount (USD)</span><span><input id="amountInput" value="" inputmode="decimal" aria-label="Receipt amount in USD" /></span></div>
+        <div class="r-row"><span>Authorised scope</span><span id="rScope">—</span></div>
+        <div class="r-row"><span>Issued</span><span id="rIssued">—</span></div>
+        <div class="sig">
+          <span style="color:#9a917a">SHA-256 of receipt (computed server-side)</span>
+          <code id="receiptHash">—</code>
+          <span style="color:#9a917a;display:block;margin-top:8px" id="sigLabel">Ed25519 signature</span>
+          <code id="receiptSig">—</code>
+        </div>
+      </div>
+      <div class="btnrow">
+        <button class="btn btn-gold" id="createReceipt" type="button">Create signed receipt</button>
+        <button class="btn btn-ghost" id="downloadReceipt" type="button">Download receipt (.json)</button>
+        <button class="btn btn-ghost" id="resetReceipt" type="button">Reset amount</button>
+      </div>
+      <p class="tamper-note">Try it: create a receipt, edit the amount above, then run verification again. Step 4 fails — a forged receipt can't pass, because its hash no longer matches the seal. Or click Revoke below and watch verification fail on revocation.</p>
+      <div class="btnrow">
+        <button class="btn btn-ghost" id="revokeBtn" type="button">Revoke this passport (demo)</button>
+        <button class="btn btn-ghost" id="unrevokeBtn" type="button" disabled>Restore (reload page to re-seed)</button>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel anchors" id="issue" aria-label="Issue a passport">
+    <span class="label">Issue a passport · POST /api/passports</span>
+    <h2 style="margin-top:6px">Issue your own passport</h2>
+    <p style="color:var(--muted);line-height:1.55">Generates a real Ed25519 keypair on the server. The private key is shown <strong>once</strong>, at issuance — save it. In production, keys live on the holder's device, not the server.</p>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px">
+      <label style="font-size:13px">Holder name<br><input id="fHolder" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)" placeholder="e.g. Alex"></label>
+      <label style="font-size:13px">Attestor (their agent)<br><input id="fAttestor" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)" placeholder="e.g. Alex's personal agent"></label>
+      <label style="font-size:13px">Anchor type<br><input id="fAnchor" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)" placeholder="e.g. work_email"></label>
+      <label style="font-size:13px">Mandate max (USD, blank = none)<br><input id="fMax" type="number" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)" placeholder="e.g. 250"></label>
+      <label style="font-size:13px;grid-column:1/-1">Mandate scope<br><input id="fScope" style="width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)" placeholder="e.g. groceries-only<=250"></label>
+    </div>
+    <div class="btnrow"><button class="btn btn-primary" id="issueBtn" type="button">Issue passport</button></div>
+    <pre id="issueOut" class="receipt" style="display:none"></pre>
+  </section>
+
+  <section class="panel anchors" aria-label="Why a passport cannot be copied">
+    <span class="label">Why it can't be copied</span>
+    <h2 style="margin-top:6px">Five anchors. Copy the code — you still can't copy these.</h2>
+    <div class="anchor-list">
+      <div class="anchor"><div class="n">01 / KEY</div><h3>A key only they hold</h3><p>Ed25519 key registration. The key lives on their device. Only the holder can sign — a copy has no key.</p></div>
+      <div class="anchor"><div class="n">02 / ANCHOR</div><h3>One checkable anchor</h3><p>Work email, a bank card, a university, a business record — whatever they actually have. Checked once, then only the proof is kept.</p></div>
+      <div class="anchor"><div class="n">03 / MANDATE</div><h3>A limit set in advance</h3><p>Every passport carries its scope — an amount, a category, a count. An agent literally cannot sign outside it.</p></div>
+      <div class="anchor"><div class="n">04 / ATTESTOR</div><h3>Their own agent</h3><p>Their agent knows their history with them and re-attests daily. No attestor, no passport — for anyone, not just the first holder.</p></div>
+      <div class="anchor"><div class="n">05 / HEARTBEAT</div><h3>It stays alive</h3><p>Re-attested every day. Revoke the key or stop the heartbeat and the passport dies. A copy goes stale within a day.</p></div>
+    </div>
+  </section>
+
+  <section class="panel roadmap" id="roadmap" aria-label="Roadmap">
+    <span class="label">Roadmap</span>
+    <h2 style="margin-top:6px">Where this goes next</h2>
+    <div class="phases">
+      <div class="phase-row current"><div class="when"><b>Phase 0</b>Dec 2026</div><div><h3>Working backend + frontend — this page</h3><p>Real Ed25519 passports, server verification, signed receipts, SQLite. Four example passports.</p></div><span class="tag now">You are here</span></div>
+      <div class="phase-row"><div class="when"><b>Phase 1 · Alpha</b>Jan 2027 · 4–6 weeks</div><div><h3>First partner sandbox</h3><p>Nuitée Connect sandbox + 1 hotel, 10 test travellers — book, pay, modify, cancel, all signed.</p></div><span class="tag next">Next</span></div>
+      <div class="phase-row"><div class="when"><b>Phase 2 · Beta</b>Feb–Mar 2027</div><div><h3>Open it up</h3><p>10 platforms, 1,000 passports, 50,000 verified transactions. Consumer Pro $9/mo, Enterprise pilot $25–$50 / agent / mo.</p></div><span class="tag">Planned</span></div>
+      <div class="phase-row"><div class="when"><b>Phase 3 · Launch</b>Apr 2027</div><div><h3>Public API</h3><p>Verification API at $0.02–$0.10 per check, with real Alpha / Beta numbers published at launch.</p></div><span class="tag">Planned</span></div>
+    </div>
+  </section>
+
+  <footer>
+    <div><strong style="color:var(--ink)">The Unforkable Self</strong> · Working product<br>Passports № 002–005 are illustrative personas. The product — verification + signed receipts — is for anyone.</div>
+    <div class="mono">ED25519 · SHA-256 · SQLITE<br>DEMO KEY CUSTODY — SEE README</div>
+  </footer>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
