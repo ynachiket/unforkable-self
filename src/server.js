@@ -6,45 +6,75 @@ const cryptoLib = require('./crypto');
 const { openDb, publicPassport } = require('./db');
 const { seed } = require('./seed');
 const { verifyPassport, verifyReceipt } = require('./verify');
+const { createRateLimiter } = require('./rateLimit');
+const { validateReceiptBody, validateVerifyBody, validatePassportBody } = require('./validate');
 
 const PORT = process.env.PORT || 3000;
+// Demo signing is OFF by default. Set DEMO_SIGNING=1 only for a local
+// demo/tamper test — never in production. Keys must live on the holder's device.
+const DEMO_SIGNING = process.env.DEMO_SIGNING === '1';
 const db = openDb();
 const seeded = seed(db, cryptoLib);
 if (seeded.length) console.log(`Seeded personas: ${seeded.join(', ')}`);
 
 const app = express();
 app.use(express.json({ limit: '64kb' }));
+// Malformed JSON -> clear 400, not a crash / HTML error page.
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'invalid_json', detail: 'Request body is not valid JSON.' });
+  }
+  return next(err);
+});
 app.use(express.static(path.join(__dirname, '..', 'public')));
+
+// Rate limits: 60/min per IP per endpoint by default.
+// Override in tests / deploys with RATE_LIMIT_MAX / RATE_LIMIT_WINDOW_MS.
+const verifyLimiter = createRateLimiter();
+const receiptsLimiter = createRateLimiter();
 
 function getPassport(id) {
   return db.prepare('SELECT * FROM passports WHERE id = ?').get(id);
+}
+
+// Enrich a public passport with mandate spend/remaining and revocation
+// status, so the frontend can show them without a second call.
+function enrichPassport(row) {
+  if (!row) return null;
+  const pub = publicPassport(row);
+  const spent = db.prepare('SELECT COALESCE(SUM(amount), 0) AS s FROM receipts WHERE passport_id = ?').get(row.id).s;
+  pub.mandate_spent = Number(spent) || 0;
+  pub.mandate_remaining = pub.mandate_max_amount != null
+    ? Math.max(0, pub.mandate_max_amount - pub.mandate_spent)
+    : null;
+  pub.revoked = !!row.revoked_at;
+  return pub;
 }
 
 // --- Health ---
 app.get('/api/health', (req, res) => {
   const passports = db.prepare('SELECT COUNT(*) AS n FROM passports').get().n;
   const receipts = db.prepare('SELECT COUNT(*) AS n FROM receipts').get().n;
-  res.json({ ok: true, service: 'unforkable-self', passports, receipts, time: new Date().toISOString() });
+  res.json({ ok: true, service: 'unforkable-self', passports, receipts, demo_signing: DEMO_SIGNING, time: new Date().toISOString() });
 });
 
 // --- Passports ---
 app.get('/api/passports', (req, res) => {
   const rows = db.prepare('SELECT * FROM passports ORDER BY passport_no').all();
-  res.json(rows.map(publicPassport));
+  res.json(rows.map(enrichPassport));
 });
 
 app.get('/api/passports/:id', (req, res) => {
   const row = getPassport(req.params.id);
   if (!row) return res.status(404).json({ error: 'passport_not_found' });
-  res.json(publicPassport(row));
+  res.json(enrichPassport(row));
 });
 
 app.post('/api/passports', (req, res) => {
+  const v = validatePassportBody(req.body || {});
+  if (!v.ok) return res.status(400).json({ error: v.error, detail: v.detail });
   const { holder, role, attestor, anchor_type, anchor_detail,
-    mandate_max_amount, mandate_scope, mandate_detail, expires_days } = req.body || {};
-  if (!holder || !attestor || !anchor_type || !mandate_scope) {
-    return res.status(400).json({ error: 'missing_fields', detail: 'holder, attestor, anchor_type and mandate_scope are required' });
-  }
+    mandate_max_amount, mandate_scope, mandate_detail, expires_days } = req.body;
   const { publicKeyPem, privateKeyPem } = cryptoLib.generateKeypair();
   const id = `p-${crypto.randomUUID().slice(0, 8)}`;
   const no = String(db.prepare('SELECT COUNT(*) AS n FROM passports').get().n + 1).padStart(3, '0');
@@ -60,8 +90,10 @@ app.post('/api/passports', (req, res) => {
     mandate_scope, mandate_detail || '',
     publicKeyPem, privateKeyPem, cryptoLib.fingerprint(publicKeyPem), expires, now,
   );
-  // Private key is returned ONLY at issuance. Callers must store it themselves.
-  res.status(201).json({ ...publicPassport(getPassport(id)), private_key: privateKeyPem });
+  // Private keys are NEVER returned in any API response, including at
+  // issuance. The server is the demo custodian; in production keys live
+  // on the holder's device and the server only ever sees public keys.
+  res.status(201).json(enrichPassport(getPassport(id)));
 });
 
 app.post('/api/passports/:id/revoke', (req, res) => {
@@ -69,12 +101,18 @@ app.post('/api/passports/:id/revoke', (req, res) => {
   if (!row) return res.status(404).json({ error: 'passport_not_found' });
   const now = new Date().toISOString();
   db.prepare('UPDATE passports SET revoked_at = ? WHERE id = ?').run(now, req.params.id);
-  res.json(publicPassport(getPassport(req.params.id)));
+  res.json(enrichPassport(getPassport(req.params.id)));
 });
 
-// Demo-only signing endpoint: signs a payload with the stored private key.
+// Demo-only signing endpoint, gated behind DEMO_SIGNING=1 (default off).
 // Remove in production — keys must live on the holder's device.
 app.post('/api/passports/:id/sign', (req, res) => {
+  if (!DEMO_SIGNING) {
+    return res.status(403).json({
+      error: 'demo_signing_disabled',
+      detail: 'Demo signing is off. Set DEMO_SIGNING=1 for a local demo only; never in production.',
+    });
+  }
   const row = getPassport(req.params.id);
   if (!row) return res.status(404).json({ error: 'passport_not_found' });
   const { payload } = req.body || {};
@@ -83,13 +121,12 @@ app.post('/api/passports/:id/sign', (req, res) => {
 });
 
 // --- Receipts (AP2-style) ---
-app.post('/api/receipts', (req, res) => {
-  const { passport_id, action, instruction, merchant, amount, currency, scope } = req.body || {};
-  const passport = passport_id ? getPassport(passport_id) : null;
+app.post('/api/receipts', receiptsLimiter, (req, res) => {
+  const v = validateReceiptBody(req.body || {});
+  if (!v.ok) return res.status(400).json({ error: v.error, detail: v.detail });
+  const { passport_id, action, instruction, merchant, amount, currency, scope } = req.body;
+  const passport = getPassport(passport_id);
   if (!passport) return res.status(404).json({ error: 'passport_not_found' });
-  if (!action || !merchant || amount == null) {
-    return res.status(400).json({ error: 'missing_fields', detail: 'action, merchant and amount are required' });
-  }
   // Mandate check before signing anything.
   if (passport.mandate_max_amount != null && Number(amount) > passport.mandate_max_amount) {
     return res.status(422).json({ error: 'mandate_exceeded', detail: `Amount ${amount} exceeds mandate max ${passport.mandate_max_amount}` });
@@ -133,9 +170,14 @@ app.get('/api/receipts', (req, res) => {
 // Body options:
 //   { passport_id, receipt_id, amount?, action? }  — verify a stored receipt (tamper test: pass a different amount)
 //   { passport_id, payload, signature, amount?, action? } — verify a raw signed payload
-app.post('/api/verify', (req, res) => {
-  const { passport_id, receipt_id, payload, signature, amount, action } = req.body || {};
-  if (!passport_id) return res.status(400).json({ error: 'missing_fields', detail: 'passport_id is required' });
+app.post('/api/verify', verifyLimiter, (req, res) => {
+  const v = validateVerifyBody(req.body || {});
+  if (!v.ok) {
+    const status = v.error === 'missing_fields' && !req.body?.passport_id ? 400 : 400;
+    // Keep the original missing-passport_id shape (400 missing_fields).
+    return res.status(status).json({ error: v.error, detail: v.detail });
+  }
+  const { passport_id, receipt_id, payload, signature, amount, action } = req.body;
   const passport = getPassport(passport_id);
   if (!passport) return res.status(404).json({ verdict: 'FAILED', reason: 'passport_not_found', detail: 'No passport with that id.', checks: { passport_exists: false } });
 
@@ -144,15 +186,12 @@ app.post('/api/verify', (req, res) => {
     if (!receipt) return res.status(404).json({ verdict: 'FAILED', reason: 'receipt_not_found', detail: 'No receipt with that id for this passport.' });
     return res.json(verifyReceipt({ passport, receipt, amount, action }));
   }
-  if (!payload || !signature) {
-    return res.status(400).json({ error: 'missing_fields', detail: 'Provide receipt_id, or payload + signature' });
-  }
   return res.json(verifyPassport({ passport, payload, signature, amount, action }));
 });
 
 app.get('/api/docs', (req, res) => res.redirect('/docs/API.md'));
 
 if (require.main === module) {
-  app.listen(PORT, () => console.log(`Unforkable Self listening on http://localhost:${PORT}`));
+  app.listen(PORT, () => console.log(`Unforkable Self listening on http://localhost:${PORT} (demo_signing=${DEMO_SIGNING})`));
 }
-module.exports = { app, db };
+module.exports = { app, db, DEMO_SIGNING };
