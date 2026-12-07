@@ -3,6 +3,8 @@ const crypto = require('node:crypto');
 
 // Canonical payload: deterministic, pipe-joined, no JSON key-order surprises.
 // Same format as the Phase 0 demo, extended with action/merchant/scope.
+// booking_ref is appended ONLY when present, so receipts issued before it
+// existed still recompute to the exact same payload (backwards-compatible).
 function canonicalPayload(fields) {
   const parts = [
     fields.receipt_id || '',
@@ -16,6 +18,7 @@ function canonicalPayload(fields) {
     fields.currency || 'USD',
     fields.scope || '',
   ];
+  if (fields.booking_ref) parts.push(fields.booking_ref);
   return parts.join('|');
 }
 
