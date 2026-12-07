@@ -2,9 +2,24 @@
 
 Base URL: `http://localhost:3000` (or `$PORT`). All JSON unless noted.
 
+## Auth
+
+Optional API-key auth, configured with the `API_KEYS` env var (comma-separated keys, e.g. `API_KEYS="key-for-nuitee,key-for-partner-two"`).
+
+- **When `API_KEYS` is set:** every `POST /api/*` route requires a matching `X-API-Key` header. Missing key → `401 { error: "missing_api_key" }`; wrong key → `403 { error: "invalid_api_key" }`. `GET` routes stay public.
+- **When unset/empty:** local/demo mode — POST routes stay open, and the server logs a warning on startup. `GET /api/health` reports `auth_enabled: true/false`.
+- Keys are compared in constant time. Rotate by replacing the key in `API_KEYS` and restarting. Never commit a real key — see `.env.example`.
+
+```bash
+curl -X POST http://localhost:3000/api/verify \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: <your-key>' \
+  -d '{"passport_id":"maya-002","receipt_id":"RCP-002-XXXX"}'
+```
+
 ## Health
 
-`GET /api/health` → `{ ok, service, passports, receipts, time }`
+`GET /api/health` → `{ ok, service, passports, receipts, demo_signing, auth_enabled, time }`
 
 ## Passports
 
