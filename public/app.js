@@ -15,11 +15,32 @@ const DEFAULTS = {
 };
 let passports = [], current = null, currentReceipt = null;
 
+// API key (optional): entered once in the UI, kept in sessionStorage
+// only — never sent to the server except as the X-API-Key header on
+// POSTs, and never persisted to disk or localStorage.
+const API_KEY_STORAGE = 'unforkable-api-key';
+function getApiKey() { try { return sessionStorage.getItem(API_KEY_STORAGE) || ''; } catch { return ''; } }
+function apiHeaders() {
+  const h = { 'Content-Type': 'application/json' };
+  const key = getApiKey();
+  if (key) h['X-API-Key'] = key;
+  return h;
+}
+
 async function api(path, opts) {
-  const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  const res = await fetch(path, { headers: apiHeaders(), ...opts });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || data.detail || `HTTP ${res.status}`);
+  if (!res.ok) {
+    if (res.status === 401 || res.status === 403) showAuthBar('This server needs an API key — enter it below and try again.');
+    throw new Error(data.error || data.detail || `HTTP ${res.status}`);
+  }
   return data;
+}
+function showAuthBar(msg) {
+  const bar = $('authBar');
+  if (!bar) return;
+  bar.style.display = 'block';
+  if (msg) $('authStatus').textContent = msg;
 }
 function clearVerdict() {
   const v = $('verdict'); v.className = 'verdict'; v.innerHTML = '';
@@ -102,8 +123,13 @@ async function runVerify() {
   const start = performance.now();
   const amount = Number($('amountInput').value);
   try {
-    const res = await fetch('/api/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ passport_id: current.id, receipt_id: currentReceipt.id, amount }) });
+    const res = await fetch('/api/verify', { method: 'POST', headers: apiHeaders(), body: JSON.stringify({ passport_id: current.id, receipt_id: currentReceipt.id, amount }) });
     const result = await res.json();
+    if (res.status === 401 || res.status === 403) {
+      showAuthBar('This server needs an API key — enter it below and try again.');
+      $('verifyNote').textContent = 'Verify failed: ' + (result.error || `HTTP ${res.status}`);
+      return;
+    }
     const ms = Math.round(result.elapsed_ms || (performance.now() - start));
     $('timer').textContent = `${ms} ms · target < 100 ms`;
     // Animate steps in order, marking failed step if any
@@ -129,7 +155,11 @@ async function runVerify() {
 async function load() {
   try {
     const h = await api('/api/health');
-    $('healthLine').textContent = `${h.passports} passports · ${h.receipts} receipts`;
+    $('healthLine').textContent = `${h.passports} passports · ${h.receipts} receipts${h.auth_enabled ? ' · API key required' : ''}`;
+    if (h.auth_enabled) {
+      showAuthBar(getApiKey() ? 'API key saved for this tab.' : 'This server requires an API key for receipts, verification, issuing and revoking.');
+      $('apiKeyInput').value = getApiKey();
+    }
   } catch { $('healthLine').textContent = 'backend unreachable'; }
   passports = await api('/api/passports');
   const tabs = $('personaTabs');
@@ -143,6 +173,16 @@ async function load() {
   });
   if (passports[0]) applyPassport(passports[0]);
 }
+$('saveApiKey').addEventListener('click', () => {
+  const v = $('apiKeyInput').value.trim();
+  try { if (v) sessionStorage.setItem(API_KEY_STORAGE, v); else sessionStorage.removeItem(API_KEY_STORAGE); } catch {}
+  $('authStatus').textContent = v ? 'API key saved for this tab only — it is not sent anywhere except as X-API-Key on POSTs.' : 'API key cleared.';
+});
+$('clearApiKey').addEventListener('click', () => {
+  try { sessionStorage.removeItem(API_KEY_STORAGE); } catch {}
+  $('apiKeyInput').value = '';
+  $('authStatus').textContent = 'API key cleared.';
+});
 $('runVerify').addEventListener('click', runVerify);
 $('createReceipt').addEventListener('click', createReceipt);
 $('resetReceipt').addEventListener('click', () => { if (current) applyPassport(current); });
