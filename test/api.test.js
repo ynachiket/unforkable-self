@@ -63,7 +63,9 @@ test('issue → verify → revoke → verify fails', async () => {
     mandate_scope: 'general', mandate_max_amount: 100,
   });
   assert.equal(issued.status, 201);
-  assert.ok(issued.data.private_key, 'private key returned once at issuance');
+  assert.ok(!('private_key' in issued.data), 'private keys must never be returned, even at issuance');
+  assert.equal(issued.data.mandate_remaining, 100);
+  assert.equal(issued.data.revoked, false);
   const id = issued.data.id;
 
   const receipt = await post('/api/receipts', { passport_id: id, action: 'book', merchant: 'Shop', amount: 50 });
