@@ -26,6 +26,17 @@
     <p>One person. One agent. One passport that proves — cryptographically — that an agent acted <strong>for you, with your permission</strong>, and leaves a signed receipt anyone can check and no one can copy. This is the working product, not a mock: passports are real Ed25519 keys in SQLite, verification runs on the server in &lt;100&nbsp;ms.</p>
   </header>
 
+  <div class="panel" id="authBar" style="display:none;margin-top:16px" aria-label="API key">
+    <span class="label">API key · only shown when the server requires one</span>
+    <p style="color:var(--muted);line-height:1.55;margin:8px 0 12px">This server requires an API key for receipts, verification, issuing and revoking. Enter it once — it is kept in this tab's session storage only, never sent anywhere except as the <code class="mono">X-API-Key</code> header on POSTs.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <input id="apiKeyInput" type="password" autocomplete="off" placeholder="Paste your API key" style="flex:1;min-width:220px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)" />
+      <button class="btn btn-primary" id="saveApiKey" type="button">Save key for this tab</button>
+      <button class="btn btn-ghost" id="clearApiKey" type="button">Clear</button>
+    </div>
+    <p class="tamper-note" id="authStatus" aria-live="polite"></p>
+  </div>
+
   <section class="switcher" id="passports" aria-label="Choose a passport to explore">
     <span class="label">Four passports · Four ordinary lives</span>
     <h2>Click through — same product, different anchors</h2>
