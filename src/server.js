@@ -7,6 +7,7 @@ const { openDb, publicPassport } = require('./db');
 const { seed } = require('./seed');
 const { verifyPassport, verifyReceipt } = require('./verify');
 const { createRateLimiter } = require('./rateLimit');
+const { requireApiKey, isAuthEnabled } = require('./auth');
 const { validateReceiptBody, validateVerifyBody, validatePassportBody } = require('./validate');
 
 const PORT = process.env.PORT || 3000;
@@ -55,7 +56,7 @@ function enrichPassport(row) {
 app.get('/api/health', (req, res) => {
   const passports = db.prepare('SELECT COUNT(*) AS n FROM passports').get().n;
   const receipts = db.prepare('SELECT COUNT(*) AS n FROM receipts').get().n;
-  res.json({ ok: true, service: 'unforkable-self', passports, receipts, demo_signing: DEMO_SIGNING, time: new Date().toISOString() });
+  res.json({ ok: true, service: 'unforkable-self', passports, receipts, demo_signing: DEMO_SIGNING, auth_enabled: isAuthEnabled(), time: new Date().toISOString() });
 });
 
 // --- Passports ---
@@ -70,7 +71,7 @@ app.get('/api/passports/:id', (req, res) => {
   res.json(enrichPassport(row));
 });
 
-app.post('/api/passports', (req, res) => {
+app.post('/api/passports', requireApiKey, (req, res) => {
   const v = validatePassportBody(req.body || {});
   if (!v.ok) return res.status(400).json({ error: v.error, detail: v.detail });
   const { holder, role, attestor, anchor_type, anchor_detail,
@@ -96,7 +97,7 @@ app.post('/api/passports', (req, res) => {
   res.status(201).json(enrichPassport(getPassport(id)));
 });
 
-app.post('/api/passports/:id/revoke', (req, res) => {
+app.post('/api/passports/:id/revoke', requireApiKey, (req, res) => {
   const row = getPassport(req.params.id);
   if (!row) return res.status(404).json({ error: 'passport_not_found' });
   const now = new Date().toISOString();
@@ -106,7 +107,7 @@ app.post('/api/passports/:id/revoke', (req, res) => {
 
 // Demo-only signing endpoint, gated behind DEMO_SIGNING=1 (default off).
 // Remove in production — keys must live on the holder's device.
-app.post('/api/passports/:id/sign', (req, res) => {
+app.post('/api/passports/:id/sign', requireApiKey, (req, res) => {
   if (!DEMO_SIGNING) {
     return res.status(403).json({
       error: 'demo_signing_disabled',
@@ -121,7 +122,7 @@ app.post('/api/passports/:id/sign', (req, res) => {
 });
 
 // --- Receipts (AP2-style) ---
-app.post('/api/receipts', receiptsLimiter, (req, res) => {
+app.post('/api/receipts', requireApiKey, receiptsLimiter, (req, res) => {
   const v = validateReceiptBody(req.body || {});
   if (!v.ok) return res.status(400).json({ error: v.error, detail: v.detail });
   const { passport_id, action, instruction, merchant, amount, currency, scope } = req.body;
@@ -170,7 +171,7 @@ app.get('/api/receipts', (req, res) => {
 // Body options:
 //   { passport_id, receipt_id, amount?, action? }  — verify a stored receipt (tamper test: pass a different amount)
 //   { passport_id, payload, signature, amount?, action? } — verify a raw signed payload
-app.post('/api/verify', verifyLimiter, (req, res) => {
+app.post('/api/verify', requireApiKey, verifyLimiter, (req, res) => {
   const v = validateVerifyBody(req.body || {});
   if (!v.ok) {
     const status = v.error === 'missing_fields' && !req.body?.passport_id ? 400 : 400;
@@ -192,6 +193,9 @@ app.post('/api/verify', verifyLimiter, (req, res) => {
 app.get('/api/docs', (req, res) => res.redirect('/docs/API.md'));
 
 if (require.main === module) {
-  app.listen(PORT, () => console.log(`Unforkable Self listening on http://localhost:${PORT} (demo_signing=${DEMO_SIGNING})`));
+  if (!isAuthEnabled()) {
+    console.log('WARNING: API_KEYS is not set — POST /api/* routes are open (local/demo mode). Set API_KEYS before any public deploy.');
+  }
+  app.listen(PORT, () => console.log(`Unforkable Self listening on http://localhost:${PORT} (demo_signing=${DEMO_SIGNING}, auth_enabled=${isAuthEnabled()})`));
 }
-module.exports = { app, db, DEMO_SIGNING };
+module.exports = { app, db, DEMO_SIGNING, isAuthEnabled };
