@@ -34,11 +34,13 @@ Full docs: [`docs/API.md`](docs/API.md)
 | `GET` | `/api/passports/:id` | One passport |
 | `POST` | `/api/passports` | Issue a passport (generates Ed25519 keypair) |
 | `POST` | `/api/passports/:id/revoke` | Revoke a passport |
-| `POST` | `/api/passports/:id/sign` | **Demo only:** sign a payload with the stored private key |
-| `POST` | `/api/receipts` | Create an AP2-style signed receipt |
+| `POST` | `/api/passports/:id/sign` | **Demo only, gated:** sign a payload — only when `DEMO_SIGNING=1`, otherwise 403 |
+| `POST` | `/api/receipts` | Create an AP2-style signed receipt — rate-limited, validated |
 | `GET` | `/api/receipts/:id` | One receipt |
 | `GET` | `/api/receipts?passport_id=…` | Receipts for a passport |
-| `POST` | `/api/verify` | Verify a passport / receipt — `VERIFIED` or `FAILED` with a reason |
+| `POST` | `/api/verify` | Verify a passport / receipt — `VERIFIED` or `FAILED` with a reason — rate-limited, validated |
+
+Rate limiting: `/api/verify` and `/api/receipts` are limited to 60 requests/minute per IP by default (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` env). Over the limit returns `429 rate_limited` with a `Retry-After` header. Invalid input returns `400 invalid_input` with a clear detail message.
 
 ### Verify — example
 
@@ -79,7 +81,7 @@ curl -s -X POST http://localhost:3000/api/verify \
 npm test
 ```
 
-Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, and a full API integration test (issue → receipt → verify → tamper → revoke).
+Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), and validation + rate limiting (400 on bad input, 429 after the limit).
 
 ## Project layout
 
@@ -104,10 +106,12 @@ docs/
 
 ## Security notes — read before production
 
-- **Private keys are stored in SQLite in this prototype** so the demo can sign. That is demo custody, not production custody. In production, keys live in the holder's device / secure enclave / KMS, and the server only ever sees public keys.
-- `/api/passports/:id/sign` exists only for the demo/tamper test. Remove it in production.
+- **Private keys are never returned by any API response**, including at issuance. The server is the demo custodian; in production, keys live in the holder's device / secure enclave / KMS, and the server only ever sees public keys.
+- `/api/passports/:id/sign` is gated behind `DEMO_SIGNING=1` (default off). With the flag off it returns `403 demo_signing_disabled`. Remove it in production.
 - Receipts are signed server-side with the stored key in this build for the same reason. Production: sign client-side.
 - No auth on the API in this build — it is a local / sandbox product. Add auth before exposing it publicly.
+- `/api/verify` and `/api/receipts` are rate-limited (60/min/IP by default) and validate all input, returning clear `400 invalid_input` / `429 rate_limited` errors.
+- CI: GitHub Actions runs `npm test` on push / PR to `main`, Node 24 (`.github/workflows/ci.yml`).
 
 ## Roadmap
 
