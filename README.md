@@ -33,6 +33,7 @@ The image is Node 24 slim, `npm ci --omit=dev`, no dev dependencies, and runs as
 |---|---|---|
 | `DEMO_SIGNING` | `0` (default) | Demo signing must stay off in production — keys must live on the holder's device |
 | `RATE_LIMIT_MAX` | `60` (default, per IP per minute) | Limits `/api/verify` and `/api/receipts`; raise only if a trusted partner needs more |
+| `API_KEYS` | **set in production** (comma-separated) | When set, every `POST /api/*` route requires a matching `X-API-Key` header; unset = local/demo mode, open. See Auth below |
 | `PORT` | set by the platform, or `3000` | The server listens on `PORT` |
 | `DB_PATH` | `/app/data/unforkable.db` | Inside Docker; locally it defaults to `data/unforkable.db` |
 
@@ -45,6 +46,7 @@ docker run -d --name unforkable-self \
   -v unforkable-data:/app/data \
   -e DEMO_SIGNING=0 \
   -e RATE_LIMIT_MAX=60 \
+  -e API_KEYS="replace-with-a-long-random-key" \
   unforkable-self
 # open http://localhost:3000/api/health
 ```
@@ -58,7 +60,7 @@ Render detects the `Dockerfile` automatically:
 1. New → Web Service → connect `ynachiket/unforkable-self`
 2. Runtime: **Docker**
 3. Add a persistent disk, mount path `/app/data`
-4. Environment variables: `DEMO_SIGNING=0`, `RATE_LIMIT_MAX=60` (Render sets `PORT` for you)
+4. Environment variables: `DEMO_SIGNING=0`, `RATE_LIMIT_MAX=60`, `API_KEYS="replace-with-a-long-random-key"` (Render sets `PORT` for you)
 
 ### Fly.io
 
@@ -74,6 +76,7 @@ In `fly.toml`, mount the volume at `/app/data` and set:
 [env]
   DEMO_SIGNING = "0"
   RATE_LIMIT_MAX = "60"
+  API_KEYS = "replace-with-a-long-random-key"
 
 [[mounts]]
   source = "unforkable_data"
@@ -82,7 +85,21 @@ In `fly.toml`, mount the volume at `/app/data` and set:
 
 Fly sets `PORT` automatically; the server listens on it.
 
-> **Before any public deploy:** add auth to the API. There is none in this build — it is a local / sandbox product. See Security notes below.
+> **Before any public deploy:** set `API_KEYS` (see Auth below). Without it the API is open — fine locally, not in public.
+
+## Auth
+
+Optional API-key auth, no new dependencies. Set `API_KEYS` to a comma-separated list of long random keys (one per partner works well):
+
+```bash
+API_KEYS="key-for-nuitee,key-for-partner-two" npm start
+# or copy .env.example to .env and fill it in (.env is gitignored)
+```
+
+- **When `API_KEYS` is set:** every `POST /api/*` route (issue, revoke, sign, receipts, verify) requires a matching `X-API-Key` header. Missing key → `401 missing_api_key`; wrong key → `403 invalid_api_key`. `GET` routes stay public.
+- **When unset/empty:** local/demo mode stays open, and the server logs a warning on startup. `GET /api/health` reports `auth_enabled`.
+- **Frontend:** if the server requires a key, an API-key box appears — enter it once, it is kept in that tab's `sessionStorage` only and sent as `X-API-Key` on POSTs.
+- **Rotate a key** by replacing it in `API_KEYS` and restarting the server. Never commit a real key — use `.env.example` as the template.
 
 ## API
 
@@ -102,6 +119,8 @@ Full docs: [`docs/API.md`](docs/API.md)
 | `POST` | `/api/verify` | Verify a passport / receipt — `VERIFIED` or `FAILED` with a reason — rate-limited, validated |
 
 Rate limiting: `/api/verify` and `/api/receipts` are limited to 60 requests/minute per IP by default (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` env). Over the limit returns `429 rate_limited` with a `Retry-After` header. Invalid input returns `400 invalid_input` with a clear detail message.
+
+Auth: when `API_KEYS` is set, every `POST /api/*` route requires a matching `X-API-Key` header — missing → `401 missing_api_key`, wrong → `403 invalid_api_key`. `GET` routes stay public. See the Auth section in the README.
 
 ### Verify — example
 
@@ -142,27 +161,30 @@ curl -s -X POST http://localhost:3000/api/verify \
 npm test
 ```
 
-Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), and validation + rate limiting (400 on bad input, 429 after the limit).
+Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), validation + rate limiting (400 on bad input, 429 after the limit), and auth (open when `API_KEYS` is unset, `401 missing_api_key` / `403 invalid_api_key` when set, correct key works, GETs stay public).
 
 ## Project layout
 
 ```
 Dockerfile      Node 24 slim image, data volume at /app/data, DEMO_SIGNING=0
 .dockerignore   Keeps node_modules, data, .git, tests out of the image
+.env.example    Env template — API_KEYS, DEMO_SIGNING, RATE_LIMIT_MAX (no real keys)
 src/
   server.js     Express app, static frontend, API routes
+  auth.js       Optional API-key auth (API_KEYS env, X-API-Key header)
   db.js         SQLite (node:sqlite) — passports, receipts
   crypto.js     Ed25519 keys, canonical payload, SHA-256, sign/verify
   seed.js       The four illustrative personas
   verify.js     Verification logic (signature, mandate, expiry, revocation, receipt)
 public/
   index.html    Frontend — persona switcher, passport card, verification, receipts
-  app.js        Frontend logic — talks to /api/*
+  app.js        Frontend logic — talks to /api/*, API-key box in sessionStorage
   styles.css    Reused from the Phase 0 prototype
 test/
   crypto.test.js
   verify.test.js
   api.test.js
+  auth.test.js
 docs/
   API.md
 ```
@@ -172,7 +194,7 @@ docs/
 - **Private keys are never returned by any API response**, including at issuance. The server is the demo custodian; in production, keys live in the holder's device / secure enclave / KMS, and the server only ever sees public keys.
 - `/api/passports/:id/sign` is gated behind `DEMO_SIGNING=1` (default off). With the flag off it returns `403 demo_signing_disabled`. Remove it in production.
 - Receipts are signed server-side with the stored key in this build for the same reason. Production: sign client-side.
-- No auth on the API in this build — it is a local / sandbox product. Add auth before exposing it publicly.
+- **API-key auth (optional, off by default):** set `API_KEYS` (comma-separated) and every `POST /api/*` route requires a matching `X-API-Key` header — missing → `401 missing_api_key`, wrong → `403 invalid_api_key`. `GET` routes stay public. If `API_KEYS` is unset the API stays open (local/demo mode) and the server logs a warning on startup — set it before any public deploy. Keys are compared in constant time (SHA-256 + `timingSafeEqual`). The frontend offers a key box that keeps the key in that tab's `sessionStorage` only.
 - `/api/verify` and `/api/receipts` are rate-limited (60/min/IP by default) and validate all input, returning clear `400 invalid_input` / `429 rate_limited` errors.
 - CI: GitHub Actions runs `npm test` on push / PR to `main`, Node 24 (`.github/workflows/ci.yml`).
 
