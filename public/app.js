@@ -151,6 +151,20 @@ async function runVerify() {
   } catch (e) {
     $('verifyNote').textContent = 'Verify failed: ' + e.message;
   } finally { btn.disabled = false; }
+  loadAudit();
+}
+async function loadAudit() {
+  const list = $('auditList');
+  if (!list) return;
+  try {
+    const a = await api('/api/audit?limit=8');
+    $('auditSummary').textContent = `${a.total} checks recorded · ${a.verified} verified · ${a.failed} failed`;
+    list.innerHTML = a.attempts.length ? a.attempts.map((t) => {
+      const ok = t.verdict === 'VERIFIED';
+      const when = new Date(t.created_at).toLocaleTimeString();
+      return `<div class="r-row"><span>${when} · ${t.passport_id || '—'}${t.receipt_id ? ' · ' + t.receipt_id : ''}</span><span><b style="color:${ok ? 'var(--ok,#1a7f4b)' : 'var(--bad,#b3261e)'}">${ok ? '✓ VERIFIED' : '✕ FAILED'}</b>${t.reason ? ` · ${t.reason}` : ''}</span></div>`;
+    }).join('') : '<p style="color:var(--muted)">No verifications yet — run one above.</p>';
+  } catch { list.innerHTML = '<p style="color:var(--muted)">Activity unavailable.</p>'; }
 }
 async function load() {
   try {
@@ -172,7 +186,9 @@ async function load() {
     tabs.appendChild(b);
   });
   if (passports[0]) applyPassport(passports[0]);
+  loadAudit();
 }
+$('refreshAudit').addEventListener('click', loadAudit);
 $('saveApiKey').addEventListener('click', () => {
   const v = $('apiKeyInput').value.trim();
   try { if (v) sessionStorage.setItem(API_KEY_STORAGE, v); else sessionStorage.removeItem(API_KEY_STORAGE); } catch {}
@@ -202,6 +218,15 @@ $('revokeBtn').addEventListener('click', async () => {
   passports = passports.map((p) => (p.id === updated.id ? updated : p));
   applyPassport(updated);
   $('verifyNote').textContent = 'Passport revoked. Run verification — it should now fail on revocation.';
+});
+$('renewBtn').addEventListener('click', async () => {
+  if (!current) return;
+  try {
+    const updated = await api(`/api/passports/${current.id}/renew`, { method: 'POST', body: JSON.stringify({ expires_days: 365 }) });
+    passports = passports.map((p) => (p.id === updated.id ? updated : p));
+    applyPassport(updated);
+    $('verifyNote').textContent = `Passport renewed — now expires ${new Date(updated.expires_at).toLocaleDateString()}.`;
+  } catch (e) { $('verifyNote').textContent = 'Renew failed: ' + e.message; }
 });
 $('issueBtn').addEventListener('click', async () => {
   const body = {
