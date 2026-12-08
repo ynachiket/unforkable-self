@@ -56,18 +56,63 @@ Sets `revoked_at`. Verification after this fails with `revoked`.
 ### Renew — `POST /api/passports/:id/renew`
 Extends the passport's expiry from now. Body: `{ "expires_days": 365 }` (1–1825) or `{ "expires_at": "<ISO date in the future>" }`. Returns the enriched passport. An expired (but not revoked) passport can be renewed back to life; a revoked passport returns `422 revoked`.
 
+### Rotate key — `POST /api/passports/:id/rotate`
+Replaces the passport's Ed25519 keypair with a fresh one — the recovery path for a **lost device or a suspected key compromise**. The retired public key is kept in key history, so **old receipts stay valid**: verification tries the current key first, then each previous key, and reports which one verified the receipt (`verified_with_key`: `"current"`, or the previous key's fingerprint). New receipts are signed with the new key only — a retired key can never sign again. Returns the enriched public passport: new `public_key` / `fingerprint`, `previous_public_keys` (in rotation order), `key_rotation_count`, `key_rotated_at`. The new private key is **never returned**, same as at issuance. An expired passport can rotate (renewal is separate); a revoked passport returns `409 revoked` — revocation is final. Rotate again and history accumulates: two rotations keep both retired keys. `GET /api/passports/:id` and list views carry the same history fields, and export bundles carry them too, so an offline verifier has everything it needs.
+
 ### Export — `GET /api/passports/:id/export`
 Everything a verifier (e.g. Nuitée) needs to check a passport without calling back: the public passport view (no private key), every receipt with its signature + hash + payload, and each receipt's verification status recomputed at export time. Read-only — exporting never bumps `verified_count` and never writes to the audit trail. A revoked passport's receipts export with `verification.verdict: "FAILED"` / `reason: "revoked"`.
 
 ```json
-{ "format": "unforkable-self-export/1", "exported_at": "…",
+{ "format": "unforkable-self-export/2", "exported_at": "…",
   "passport": { "id": "maya-002", "holder": "Maya", "mandate_remaining": 30.01, "revoked": false, "…" },
+  "revocations": { "format": "unforkable-self-revocations/1", "issued_at": "…",
+    "entries": [], "count": 0, "public_key": "-----BEGIN PUBLIC KEY-----\n…", "signature": "…" },
   "receipts": [{ "id": "RCP-002-…", "hash": "…", "signature": "…", "verified_count": 1,
                  "verification": { "verdict": "VERIFIED", "reason": null, "checks": { "…" }, "elapsed_ms": 0.4 } }],
   "summary": { "receipt_count": 1, "verified": 1, "failed": 0, "total_verified_count": 1 } }
 ```
 
 `GET /api/passports/:id/export` for an unknown passport → `404 passport_not_found`.
+
+## Offline verification — `npm run verify:receipt`
+
+A verifier (e.g. Nuitée) can check a signed receipt **without calling this server at all** — so it never has to trust the issuer's server to tell the truth about its own receipts. `scripts/verify-receipt.js` is a standalone CLI: no server, no DB, no network, no private key. It runs the same `verifyReceipt()` code as `POST /api/verify` (same canonical payload, same SHA-256, same Ed25519 check), so offline and online verdicts agree on the same receipt.
+
+```bash
+# 1. Create a receipt (Maya, $189.99 — inside her $220 mandate) and save it
+curl -s -X POST http://localhost:3000/api/receipts \
+  -H 'Content-Type: application/json' \
+  -d '{"passport_id":"maya-002","action":"book","merchant":"NikeAI demo merchant","amount":189.99,"instruction":"Get me the limited drop — my size only"}' \
+  > receipt.json
+# 2. Save the public passport (or the whole export bundle)
+curl -s http://localhost:3000/api/passports/maya-002 > passport.json
+#    — or: curl -s http://localhost:3000/api/passports/maya-002/export > bundle.json
+
+# 3. Verify offline — exit 0, prints VERIFIED
+npm run verify:receipt -- --receipt receipt.json --passport passport.json
+# → VERIFIED  RCP-002-… — Passport maya-002 (Maya) is genuine, …
+# A whole bundle verifies every receipt in it:
+npm run verify:receipt -- --receipt bundle.json
+# A bare public key works too (PEM, or base64/hex of the PEM or DER form):
+npm run verify:receipt -- --receipt receipt.json --public-key "$(python3 -c "import json;print(json.load(open('passport.json'))['public_key'])")"
+# → VERIFIED … (expiry is reported skipped, not passed — no passport was supplied)
+```
+
+Tamper with the receipt (e.g. change `amount` to `999` in `receipt.json`) and the same command exits 1 with `FAILED (receipt_integrity)`. Other failure reasons: `bad_signature` (wrong public key), `mandate_exceeded` (amount over the mandate — pass `--mandate <amount>` to check against a different cap), `expired`, `revoked`. With a bundle, `--receipt-id <id>` verifies one receipt; `--json` prints machine-readable output. A private key is never accepted — passing one exits 2.
+
+**After a key rotation** (`POST /api/passports/:id/rotate`), a receipt signed with the retired key still verifies offline: a passport file or export bundle already carries `previous_public_keys`, so the same command above works unchanged and prints `verified with key: <fingerprint of the retired key>`. If you only have the new bare public key, pass the retired keys explicitly — `--previous-keys <file.json>` or `--previous-keys '["-----BEGIN PUBLIC KEY-----\\n…"]'` (`--key-history` is an alias). Without the retired key, an old receipt fails as `bad_signature` — the verifier tells you it tried the supplied key only.
+
+## Signed revocation list
+
+### `GET /api/revocations`
+```json
+{ "format": "unforkable-self-revocations/1", "issued_at": "…",
+  "entries": [{ "passport_id": "maya-002", "revoked_at": "…" }], "count": 1,
+  "public_key": "-----BEGIN PUBLIC KEY-----\n…", "signature": "…" }
+```
+Every revoked passport, signed Ed25519 by the server issuer key (generated on first use, stored in SQLite — demo custody; in production the issuer key lives in a KMS/HSM). A verifier checks the signature against the embedded public key over the canonical payload `revocations|<issued_at>|<passport_id>:<revoked_at>,…`, so a tampered list fails as `revocation_list_integrity` instead of silently passing. The list is a snapshot — only as fresh as `issued_at`, so fetch a fresh list for high-value checks. Export bundles (format `/2`) carry this list at export time.
+
+Offline: `npm run verify:receipt -- --receipt receipt.json --passport passport.json --revocations revocations.json` (or just `--receipt bundle.json` — v2 bundles carry the list). A passport on the list fails as `revoked`, even if the passport JSON itself is stale (revoked after export).
 
 ## Audit trail
 
@@ -123,8 +168,10 @@ Response — verified:
   "checks": { "passport_exists": true, "key_registration": true, "signature": true,
               "live_attestation": true, "mandate": true, "expiry": true,
               "revocation": true, "receipt_integrity": true },
+  "verified_with_key": "current",
   "elapsed_ms": 0.42 }
 ```
+`verified_with_key` is `"current"` when the passport's current key signed the receipt, or the fingerprint of the previous key that did (after a key rotation — see Rotate key above). For a raw payload verified without a signature it is `"current"`.
 
 Response — failed (examples):
 - `passport_not_found`, `receipt_not_found`
@@ -138,10 +185,10 @@ All checks run server-side; `elapsed_ms` is measured in the verify function.
 
 ## Rate limiting & validation
 
-`POST /api/verify` and `POST /api/receipts` are rate-limited twice: a global cap of 60 requests/minute per IP per endpoint by default (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS`), plus a per-passport cap of 10 receipt-creation + verify attempts per minute per passport by default (`PER_PASSPORT_RATE_LIMIT_MAX` / `PER_PASSPORT_RATE_LIMIT_WINDOW_MS`). The per-passport budget is shared across both endpoints, so one passport can't dodge it by switching between them, and a busy passport never blocks the others. Over either limit: `429 { error: "rate_limited", scope: "global" | "per_passport", retry_after_seconds }` with a `Retry-After` header; the per-passport 429 also names the `passport_id`.
+`POST /api/verify`, `POST /api/receipts` and `POST /api/passports/:id/rotate` are rate-limited twice: a global cap of 60 requests/minute per IP per endpoint by default (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS`), plus a per-passport cap of 10 receipt-creation + verify attempts + rotations per minute per passport by default (`PER_PASSPORT_RATE_LIMIT_MAX` / `PER_PASSPORT_RATE_LIMIT_WINDOW_MS`). The per-passport budget is shared across those endpoints, so one passport can't dodge it by switching between them, and a busy passport never blocks the others. Over either limit: `429 { error: "rate_limited", scope: "global" | "per_passport", retry_after_seconds }` with a `Retry-After` header; the per-passport 429 also names the `passport_id`.
 
 Invalid input: `400 { error: "invalid_input", detail: "…" }`.
 Receipts: `action` must be one of `book, pay, modify, cancel, verify, sell`; `amount` must be a finite number > 0 and <= 1000000; `currency` must be a 3-letter uppercase code; `merchant` max 200 chars; `booking_ref` max 100 chars when supplied.
 Verify: `amount` must be a finite number if supplied; `receipt_id` / `payload` / `signature` must be strings.
 
-Passports returned by `GET /api/passports` and `GET /api/passports/:id` include `mandate_spent`, `mandate_remaining` (null if no amount cap), and `revoked` (boolean), in addition to the public key fields. No endpoint returns a private key.
+Passports returned by `GET /api/passports` and `GET /api/passports/:id` include `mandate_spent`, `mandate_remaining` (null if no amount cap), `revoked` (boolean), and key-rotation history — `previous_public_keys` (retired public keys, in rotation order), `key_rotation_count`, `key_rotated_at` (null if never rotated) — in addition to the public key fields. No endpoint returns a private key.
