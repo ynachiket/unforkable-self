@@ -142,15 +142,21 @@ Full docs: [`docs/API.md`](docs/API.md)
 | `POST` | `/api/passports` | Issue a passport (generates Ed25519 keypair) |
 | `POST` | `/api/passports/:id/revoke` | Revoke a passport |
 | `POST` | `/api/passports/:id/renew` | Renew a passport — body `{ "expires_days": 365 }` or `{ "expires_at": "<ISO date>" }`. Revoked passports return `422 revoked` |
+| `POST` | `/api/passports/:id/rotate` | Rotate a passport's keypair — new Ed25519 key, old public key kept in history. Old receipts stay valid; revoked passports return `409 revoked` |
 | `POST` | `/api/passports/:id/sign` | **Demo only, gated:** sign a payload — only when `DEMO_SIGNING=1`, otherwise 403 |
 | `POST` | `/api/receipts` | Create an AP2-style signed receipt — rate-limited, validated |
 | `GET` | `/api/receipts/:id` | One receipt — includes `verified_count` |
 | `GET` | `/api/receipts?passport_id=…` | Receipts for a passport |
-| `GET` | `/api/passports/:id/export` | Export bundle for a verifier — public passport + all receipts + their verification status, read-only |
+| `GET` | `/api/passports/:id/export` | Export bundle v2 for a verifier — public passport + all receipts + their verification status + the signed revocation list, read-only |
+| `GET` | `/api/revocations` | Signed revocation list — Ed25519-signed by the server issuer key, so offline verifiers can check revocation without calling the server |
 | `GET` | `/api/audit?limit=20` | Recent verification attempts with `{ total, verified, failed }` — no keys or payloads stored |
 | `POST` | `/api/verify` | Verify a passport / receipt — `VERIFIED` or `FAILED` with a reason — rate-limited, validated, and recorded in the audit trail |
 
-Rate limiting: `/api/verify` and `/api/receipts` are limited twice — 60 requests/minute per IP per endpoint by default (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` env), plus 10 receipt-creation + verify attempts per minute per passport by default (`PER_PASSPORT_RATE_LIMIT_MAX` / `PER_PASSPORT_RATE_LIMIT_WINDOW_MS`), shared across both endpoints. Over either limit returns `429 rate_limited` with a `scope` of `global` or `per_passport` and a `Retry-After` header. Invalid input returns `400 invalid_input` with a clear detail message.
+**Key rotation:** lost device or suspected compromise? `POST /api/passports/:id/rotate` gives the passport a fresh Ed25519 keypair and retires the old public key into `previous_public_keys` (visible on `GET /api/passports/:id`, list views, and export bundles). **Old receipts stay valid** — verification tries the current key, then each previous key, and reports which one verified the receipt (`verified_with_key`: `"current"` or the retired key's fingerprint). New receipts are signed with the new key only. The new private key is never returned. An expired passport can rotate; a revoked one can't (`409 revoked`). The offline verifier accepts the same history — a passport file or export bundle already carries it, or pass `--previous-keys <file.json>` / `--key-history '<json array>'` with a bare public key. Full docs: [docs/API.md](docs/API.md).
+
+**Offline verification:** `npm run verify:receipt -- --receipt receipt.json --passport passport.json` (or `--receipt bundle.json` for a whole export bundle, or `--public-key <key>` with a bare key) checks a signed receipt with no server, no DB and no private key — same `verifyReceipt()` code as `POST /api/verify`, so offline and online verdicts agree. Exit 0 `VERIFIED`, exit 1 `FAILED` with a reason (`receipt_integrity`, `bad_signature`, `mandate_exceeded`, `expired`, `revoked`). Pass `--revocations <file>` (or use a v2 export bundle, which carries the signed list) and a passport revoked after the bundle was exported still fails as `revoked`; a tampered list fails as `revocation_list_integrity`. `GET /api/revocations` returns the signed list. See [docs/API.md](docs/API.md#offline-verification--npm-run-verifyreceipt).
+
+Rate limiting: `/api/verify`, `/api/receipts` and `/api/passports/:id/rotate` are limited twice — 60 requests/minute per IP per endpoint by default (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` env), plus 10 receipt-creation + verify attempts + rotations per minute per passport by default (`PER_PASSPORT_RATE_LIMIT_MAX` / `PER_PASSPORT_RATE_LIMIT_WINDOW_MS`), shared across those endpoints. Over either limit returns `429 rate_limited` with a `scope` of `global` or `per_passport` and a `Retry-After` header. Invalid input returns `400 invalid_input` with a clear detail message.
 
 Auth: when `API_KEYS` is set, every `POST /api/*` route requires a matching `X-API-Key` header — missing → `401 missing_api_key`, wrong → `403 invalid_api_key`. `GET` routes stay public. See the Auth section in the README.
 
@@ -193,7 +199,7 @@ curl -s -X POST http://localhost:3000/api/verify \
 npm test
 ```
 
-Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), validation + rate limiting (400 on bad input, 429 after the limit), auth (open when `API_KEYS` is unset, `401 missing_api_key` / `403 invalid_api_key` when set, correct key works, GETs stay public), audit trail (attempts recorded, `verified_count` only on success, failed lookups logged), renewal (extend by days or date, expired passports revived, revoked passports rejected), the Nuitée Alpha seed + booking cycle (10 alpha travellers, idempotent seed, demo personas untouched, alpha excluded from the default listing, book → pay → modify → cancel all verify, tampering one fails, legacy receipts without `booking_ref` still verify), and the demo script (`npm run demo` prints VERIFIED then FAILED and exits 0).
+Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), validation + rate limiting (400 on bad input, 429 after the limit), auth (open when `API_KEYS` is unset, `401 missing_api_key` / `403 invalid_api_key` when set, correct key works, GETs stay public), audit trail (attempts recorded, `verified_count` only on success, failed lookups logged), renewal (extend by days or date, expired passports revived, revoked passports rejected), the Nuitée Alpha seed + booking cycle (10 alpha travellers, idempotent seed, demo personas untouched, alpha excluded from the default listing, book → pay → modify → cancel all verify, tampering one fails, legacy receipts without `booking_ref` still verify), offline verification (a real server receipt verifies with no server, from receipt + passport or from the export bundle or a bare public key in PEM/base64-DER/hex-DER, tampered amount → `receipt_integrity`, wrong key → `bad_signature`, over-mandate → `mandate_exceeded`, expired → `expired`, offline and `POST /api/verify` agree, private keys refused), signed revocation list (empty → signed, revoke → listed with signature that verifies, tampered list fails, offline verifier honours a fresh list even with a stale passport JSON), and the demo script (`npm run demo` prints VERIFIED then FAILED and exits 0).
 
 ## Project layout
 
@@ -203,6 +209,7 @@ Dockerfile      Node 24 slim image, data volume at /app/data, DEMO_SIGNING=0
 .env.example    Env template — API_KEYS, DEMO_SIGNING, RATE_LIMIT_MAX (no real keys)
 scripts/
   demo.js       One-command demo: receipt → VERIFIED → tamper → FAILED → audit → renew
+  verify-receipt.js Offline verifier: check a receipt/bundle with no server, DB or private key
   seed-alpha.js Nuitée Alpha seed: 10 fictional test travellers (cohort 'alpha'), idempotent
   alpha-cycle.js Nuitée Alpha booking cycle: book → pay → modify → cancel, each verified
 src/
@@ -210,6 +217,7 @@ src/
   alpha.js      Nuitée Alpha travellers + idempotent seed + the test-stay cycle definition
   auth.js       Optional API-key auth (API_KEYS env, X-API-Key header); failures logged without the key
   audit.js      Audit trail: record + list verification attempts
+  revocations.js Signed revocation list: issuer key, canonical payload, build + verify
   db.js         SQLite (node:sqlite) — passports, receipts, verify_attempts
   crypto.js     Ed25519 keys, canonical payload, SHA-256, sign/verify
   seed.js       The four illustrative personas
@@ -226,6 +234,8 @@ test/
   audit-renew.test.js
   per-passport-rate-limit.test.js
   export.test.js
+  offline-verify.test.js
+  revocations.test.js
   alpha.test.js
   demo.test.js
 docs/
@@ -239,7 +249,8 @@ docs/
 - `/api/passports/:id/sign` is gated behind `DEMO_SIGNING=1` (default off). With the flag off it returns `403 demo_signing_disabled`. Remove it in production.
 - Receipts are signed server-side with the stored key in this build for the same reason. Production: sign client-side.
 - **API-key auth (optional, off by default):** set `API_KEYS` (comma-separated) and every `POST /api/*` route requires a matching `X-API-Key` header — missing → `401 missing_api_key`, wrong → `403 invalid_api_key`. `GET` routes stay public. If `API_KEYS` is unset the API stays open (local/demo mode) and the server logs a warning on startup — set it before any public deploy. Keys are compared in constant time (SHA-256 + `timingSafeEqual`). The frontend offers a key box that keeps the key in that tab's `sessionStorage` only.
-- `/api/verify` and `/api/receipts` are rate-limited twice — 60/min/IP per endpoint by default, plus 10/min per passport across both endpoints — and validate all input, returning clear `400 invalid_input` / `429 rate_limited` errors (`scope: global | per_passport`).
+- `/api/verify`, `/api/receipts` and `/api/passports/:id/rotate` are rate-limited twice — 60/min/IP per endpoint by default, plus 10/min per passport across those endpoints — and validate all input, returning clear `400 invalid_input` / `429 rate_limited` errors (`scope: global | per_passport`).
+- Key rotation retires public keys only — the private keys of retired keys stay in server custody alongside the current one (demo custody, same caveat as issuance). A retired key can never sign new receipts; it exists only so old receipts stay verifiable.
 - CI: GitHub Actions runs `npm test` on push / PR to `main`, Node 24 (`.github/workflows/ci.yml`).
 
 ## Roadmap
