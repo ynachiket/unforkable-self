@@ -3,7 +3,13 @@ const cryptoLib = require('./crypto');
 
 // Verification logic, shared by the API and the tests.
 // Returns { verdict: 'VERIFIED'|'FAILED', reason, detail, checks, elapsed_ms }
-function verifyPassport({ passport, payload, signature, amount, action }) {
+// A VERIFIED result carries `verified_with_key`: 'current' when the
+// passport's current key signed it, or the fingerprint of the previous
+// key that did (after a key rotation — old receipts stay valid).
+// `previousKeys` is an array of public keys (PEM strings, or
+// { public_key, fingerprint } rows from passport_keys), tried in order
+// after the current key.
+function verifyPassport({ passport, payload, signature, amount, action, previousKeys = [] }) {
   const start = process.hrtime.bigint();
   const checks = {
     passport_exists: !!passport,
@@ -19,8 +25,8 @@ function verifyPassport({ passport, payload, signature, amount, action }) {
     verdict: 'FAILED', reason, detail, checks,
     elapsed_ms: Number(process.hrtime.bigint() - start) / 1e6,
   });
-  const ok = (detail) => ({
-    verdict: 'VERIFIED', reason: null, detail, checks,
+  const ok = (detail, verifiedWithKey) => ({
+    verdict: 'VERIFIED', reason: null, detail, checks, verified_with_key: verifiedWithKey,
     elapsed_ms: Number(process.hrtime.bigint() - start) / 1e6,
   });
 
@@ -49,25 +55,55 @@ function verifyPassport({ passport, payload, signature, amount, action }) {
   checks.mandate = true;
 
   if (payload && signature) {
-    const valid = cryptoLib.verifySignature(passport.public_key, payload, signature);
-    checks.signature = valid;
-    if (!valid) return fail('bad_signature', 'Signature does not verify against the passport public key.');
+    // Current key first, then each previous key in rotation order.
+    // A receipt signed before a rotation verifies against the retired
+    // key that signed it; a receipt signed after verifies against the
+    // current key. Only the current key can sign new receipts.
+    const candidates = [{ public_key: passport.public_key, label: 'current' }];
+    for (const prev of previousKeys || []) {
+      const pem = typeof prev === 'string' ? prev : prev.public_key;
+      if (!pem || pem === passport.public_key) continue;
+      candidates.push({
+        public_key: pem,
+        label: typeof prev === 'string' ? cryptoLib.fingerprint(pem) : (prev.fingerprint || cryptoLib.fingerprint(pem)),
+      });
+    }
+    let matched = null;
+    for (const candidate of candidates) {
+      if (cryptoLib.verifySignature(candidate.public_key, payload, signature)) {
+        matched = candidate;
+        break;
+      }
+    }
+    checks.signature = !!matched;
+    if (!matched) {
+      const tried = candidates.length > 1
+        ? ` (tried the current key and ${candidates.length - 1} previous key${candidates.length - 1 === 1 ? '' : 's'})`
+        : '';
+      return fail('bad_signature', `Signature does not verify against the passport public key${tried}.`);
+    }
+    return ok(
+      `Passport ${passport.id} (${passport.holder}) is genuine, authorised within its mandate, and not revoked or expired.`,
+      matched.label,
+    );
   }
 
-  return ok(`Passport ${passport.id} (${passport.holder}) is genuine, authorised within its mandate, and not revoked or expired.`);
+  return ok(`Passport ${passport.id} (${passport.holder}) is genuine, authorised within its mandate, and not revoked or expired.`, 'current');
 }
 
 // Verify a stored receipt, optionally against a tampered amount/action.
 // If amount/action are supplied and differ from the stored receipt, the
 // recomputed hash will not match — that is the tamper test.
-function verifyReceipt({ passport, receipt, amount, action }) {
+// `previousKeys` (see verifyPassport) lets receipts signed before a
+// key rotation still verify against the retired key.
+function verifyReceipt({ passport, receipt, amount, action, previousKeys = [] }) {
   const checkAmount = amount != null ? Number(amount) : receipt.amount;
   const checkAction = action || receipt.action;
   const payload = cryptoLib.canonicalPayload({
     receipt_id: receipt.id, passport_id: receipt.passport_id, holder: passport.holder,
     agent: passport.attestor, instruction: receipt.instruction, action: checkAction,
     merchant: receipt.merchant, amount: checkAmount, currency: receipt.currency,
-    scope: receipt.scope,
+    scope: receipt.scope, booking_ref: receipt.booking_ref || undefined,
   });
   const hash = cryptoLib.sha256Hex(payload);
   if (hash !== receipt.hash) {
@@ -81,7 +117,7 @@ function verifyReceipt({ passport, receipt, amount, action }) {
       elapsed_ms: Number(process.hrtime.bigint() - start) / 1e6,
     };
   }
-  const result = verifyPassport({ passport, payload, signature: receipt.signature, amount: checkAmount, action: checkAction });
+  const result = verifyPassport({ passport, payload, signature: receipt.signature, amount: checkAmount, action: checkAction, previousKeys });
   result.checks.receipt_integrity = true;
   return result;
 }
