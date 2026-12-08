@@ -41,22 +41,24 @@ const PERSONAS = [
 ];
 
 function seed(db, cryptoLib) {
-  const count = db.prepare('SELECT COUNT(*) AS n FROM passports').get().n;
+  // Count demo-cohort passports only: alpha travellers (cohort 'alpha')
+  // must never block the demo seed, and the demo seed must never touch them.
+  const count = db.prepare("SELECT COUNT(*) AS n FROM passports WHERE cohort = 'demo'").get().n;
   if (count > 0) return [];
   const now = new Date().toISOString();
   const expires = new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString();
   const insert = db.prepare(`INSERT INTO passports
     (id, passport_no, holder, role, attestor, anchor_type, anchor_detail,
-     mandate_max_amount, mandate_scope, mandate_detail,
+     mandate_max_amount, mandate_scope, mandate_detail, cohort,
      public_key, private_key, fingerprint, expires_at, created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   const created = [];
   for (const p of PERSONAS) {
     const { publicKeyPem, privateKeyPem } = cryptoLib.generateKeypair();
     insert.run(
       p.id, p.passport_no, p.holder, p.role, p.attestor,
       p.anchor_type, p.anchor_detail,
-      p.mandate_max_amount, p.mandate_scope, p.mandate_detail,
+      p.mandate_max_amount, p.mandate_scope, p.mandate_detail, 'demo',
       publicKeyPem, privateKeyPem, cryptoLib.fingerprint(publicKeyPem),
       expires, now,
     );
