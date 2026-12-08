@@ -16,7 +16,7 @@ const RECEIPT_ACTIONS = new Set(['book', 'pay', 'modify', 'cancel', 'verify', 's
 
 function validateReceiptBody(body) {
   if (!body || typeof body !== 'object') return { ok: false, error: 'invalid_input', detail: 'Body must be a JSON object.' };
-  const { passport_id, action, merchant, amount, currency, instruction, scope } = body;
+  const { passport_id, action, merchant, amount, currency, instruction, scope, booking_ref } = body;
   if (!isNonEmptyString(passport_id, 100)) return { ok: false, error: 'invalid_input', detail: 'passport_id must be a non-empty string.' };
   if (!isNonEmptyString(action, 50) || !RECEIPT_ACTIONS.has(action)) {
     return { ok: false, error: 'invalid_input', detail: `action must be one of: ${[...RECEIPT_ACTIONS].join(', ')}.` };
@@ -31,6 +31,9 @@ function validateReceiptBody(body) {
   }
   if (scope !== undefined && (typeof scope !== 'string' || scope.length > 200)) {
     return { ok: false, error: 'invalid_input', detail: 'scope must be a string (max 200 chars).' };
+  }
+  if (booking_ref !== undefined && booking_ref !== null && (typeof booking_ref !== 'string' || booking_ref.length > 100)) {
+    return { ok: false, error: 'invalid_input', detail: 'booking_ref must be a string (max 100 chars).' };
   }
   return { ok: true };
 }
@@ -76,4 +79,23 @@ function validatePassportBody(body) {
   return { ok: true };
 }
 
-module.exports = { validateReceiptBody, validateVerifyBody, validatePassportBody, RECEIPT_ACTIONS };
+function validateRenewBody(body) {
+  if (!body || typeof body !== 'object') return { ok: false, error: 'invalid_input', detail: 'Body must be a JSON object.' };
+  const { expires_days, expires_at } = body;
+  if (expires_days !== undefined && expires_days !== null) {
+    if (!isFiniteNumber(expires_days) || expires_days <= 0 || expires_days > 1825) {
+      return { ok: false, error: 'invalid_input', detail: 'expires_days must be a positive number up to 1825 (5 years).' };
+    }
+    return { ok: true };
+  }
+  if (expires_at !== undefined && expires_at !== null) {
+    const d = new Date(expires_at);
+    if (typeof expires_at !== 'string' || Number.isNaN(d.getTime()) || d <= new Date()) {
+      return { ok: false, error: 'invalid_input', detail: 'expires_at must be an ISO date in the future.' };
+    }
+    return { ok: true };
+  }
+  return { ok: false, error: 'missing_fields', detail: 'Provide expires_days or expires_at' };
+}
+
+module.exports = { validateReceiptBody, validateVerifyBody, validatePassportBody, validateRenewBody, RECEIPT_ACTIONS };
