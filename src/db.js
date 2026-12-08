@@ -21,6 +21,7 @@ function openDb(dbPath = DB_PATH) {
       mandate_max_amount REAL,
       mandate_scope TEXT NOT NULL,
       mandate_detail TEXT NOT NULL,
+      cohort TEXT NOT NULL DEFAULT 'demo',
       public_key TEXT NOT NULL,
       private_key TEXT NOT NULL,
       fingerprint TEXT NOT NULL,
@@ -32,6 +33,7 @@ function openDb(dbPath = DB_PATH) {
       id TEXT PRIMARY KEY,
       passport_id TEXT NOT NULL REFERENCES passports(id),
       action TEXT NOT NULL,
+      booking_ref TEXT,
       instruction TEXT NOT NULL,
       merchant TEXT NOT NULL,
       amount REAL NOT NULL,
@@ -40,9 +42,51 @@ function openDb(dbPath = DB_PATH) {
       payload TEXT NOT NULL,
       hash TEXT NOT NULL,
       signature TEXT NOT NULL,
+      verified_count INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS verify_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      passport_id TEXT,
+      receipt_id TEXT,
+      verdict TEXT NOT NULL,
+      reason TEXT,
+      elapsed_ms REAL,
+      created_at TEXT NOT NULL
+    );
+    -- Key rotation history: every public key a passport has retired, in
+    -- rotation order. Old receipts stay valid because verification tries
+    -- the current key first, then each previous key. Private keys are
+    -- never stored here — only public keys.
+    CREATE TABLE IF NOT EXISTS passport_keys (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      passport_id TEXT NOT NULL REFERENCES passports(id),
+      public_key TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      rotated_at TEXT NOT NULL
+    );
   `);
+  // Migration for DBs created before verified_count / verify_attempts
+  // existed: add the column if it is missing, ignore if already there.
+  const receiptCols = db.prepare('PRAGMA table_info(receipts)').all().map((c) => c.name);
+  if (!receiptCols.includes('verified_count')) {
+    db.exec('ALTER TABLE receipts ADD COLUMN verified_count INTEGER NOT NULL DEFAULT 0');
+  }
+  // Alpha prep: cohort flags passports as 'demo' or 'alpha' so the
+  // Nuitée sandbox travellers never mix into the demo listing; receipts
+  // gain an optional booking_ref tying the book/pay/modify/cancel
+  // receipts of one stay together.
+  const passportCols = db.prepare('PRAGMA table_info(passports)').all().map((c) => c.name);
+  if (!passportCols.includes('cohort')) {
+    db.exec("ALTER TABLE passports ADD COLUMN cohort TEXT NOT NULL DEFAULT 'demo'");
+  }
+  // Key rotation: timestamp of the most recent rotation, null if never rotated.
+  if (!passportCols.includes('key_rotated_at')) {
+    db.exec('ALTER TABLE passports ADD COLUMN key_rotated_at TEXT');
+  }
+  if (!receiptCols.includes('booking_ref')) {
+    db.exec('ALTER TABLE receipts ADD COLUMN booking_ref TEXT');
+  }
   return db;
 }
 
