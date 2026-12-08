@@ -106,13 +106,32 @@ Tamper with the receipt (e.g. change `amount` to `999` in `receipt.json`) and th
 
 ### `GET /api/revocations`
 ```json
-{ "format": "unforkable-self-revocations/1", "issued_at": "…",
-  "entries": [{ "passport_id": "maya-002", "revoked_at": "…" }], "count": 1,
+{ "format": "unforkable-self-revocations/2", "issued_at": "…", "sequence": 1,
+  "entries": [{ "sequence": 1, "passport_id": "maya-002", "revoked_at": "…", "issued_at": "…" }], "count": 1,
   "public_key": "-----BEGIN PUBLIC KEY-----\n…", "signature": "…" }
 ```
-Every revoked passport, signed Ed25519 by the server issuer key (generated on first use, stored in SQLite — demo custody; in production the issuer key lives in a KMS/HSM). A verifier checks the signature against the embedded public key over the canonical payload `revocations|<issued_at>|<passport_id>:<revoked_at>,…`, so a tampered list fails as `revocation_list_integrity` instead of silently passing. The list is a snapshot — only as fresh as `issued_at`, so fetch a fresh list for high-value checks. Export bundles (format `/2`) carry this list at export time.
+Every revoked passport, signed Ed25519 by the server issuer key (generated on first use, stored in SQLite — demo custody; in production the issuer key lives in a KMS/HSM). Each revocation has a monotonic `sequence` (never reused) and the `issued_at` it was recorded; the list's top-level `sequence` is the highest entry (0 when empty) — a watermark: a verifier holding sequence N has every revocation up to N. A verifier checks the signature against the embedded public key over the canonical payload `revocations/2|<JSON [issued_at, sequence, [[seq, passport_id, revoked_at, issued_at], …]]>` (format `/1` lists — no sequences, payload `revocations|<issued_at>|<passport_id>:<revoked_at>|…` — still verify), so a tampered list fails as `revocation_list_integrity` instead of silently passing. The list is a snapshot — only as fresh as `issued_at`, so fetch a fresh list for high-value checks. Export bundles (format `/2`) carry this list at export time.
 
 Offline: `npm run verify:receipt -- --receipt receipt.json --passport passport.json --revocations revocations.json` (or just `--receipt bundle.json` — v2 bundles carry the list). A passport on the list fails as `revoked`, even if the passport JSON itself is stale (revoked after export).
+
+`POST /api/passports/:id/revoke` returns the passport plus `revocation_sequence`. Revoking is idempotent: a repeat keeps the original `revoked_at` and sequence.
+
+### `GET /api/revocations/status`
+```json
+{ "latest_sequence": 3, "latest_passport_id": "dario-005", "issued_at": "…", "age_seconds": 42.1,
+  "list_issued_at": "…", "list_sequence": 3, "propagation_lag_seconds": 0.001, "count": 3,
+  "now": "…", "max_lag_seconds": 15, "within_bound": true }
+```
+Propagation monitoring, unsigned (for dashboards and alerts, not verification decisions). `age_seconds` = now − the latest revocation's `issued_at`. `propagation_lag_seconds` = now − `issued_at` of the signed list the origin serves; the origin signs on demand, so this is ~0 here — downstream copies (edge caches, SDK caches) are measured with the same formula by the check script. `within_bound` compares lag to `REVOCATION_MAX_LAG_SECONDS` (default 15).
+
+### Propagation check — `npm run check:revocations`
+```
+npm run check:revocations -- --url https://edge.example.com [--max-lag 15] [--issuer-public-key issuer.pem] [--min-sequence 3] [--json]
+npm run check:revocations -- --file cached-revocations.json
+```
+Fetches the list (origin, edge URL, or a file: bare list, SDK cache file, or export bundle), verifies its signature (and pin), and reports `lag_seconds` = now − signed `issued_at`. Exit 1 when lag exceeds `--max-lag` / `REVOCATION_MAX_LAG_SECONDS` (default 15s) — `revocation_lag_exceeded` — or on `revocation_list_integrity`, `revocation_list_unavailable`, or `revocation_sequence_behind` (with `--min-sequence`, e.g. the origin's `latest_sequence`). Exit 2 on usage errors. Run it per region from cron / a probe and alert on non-zero.
+
+SDK: `RevocationCache#latestSequence()` is the highest sequence it has seen; the cache never replaces a held list with one of lower sequence (`sequence_regressed`); every `verifyReceiptWithRevocations` verdict carries `revocation_sequence` (null without a list or with a `/1` list).
 
 ## Audit trail
 

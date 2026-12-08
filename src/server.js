@@ -10,7 +10,7 @@ const { createRateLimiter, createPerPassportRateLimiter } = require('./rateLimit
 const { requireApiKey, isAuthEnabled } = require('./auth');
 const { validateReceiptBody, validateVerifyBody, validatePassportBody, validateRenewBody } = require('./validate');
 const { logAttempt, listAttempts, countAttempts } = require('./audit');
-const { buildRevocationList } = require('./revocations');
+const { buildRevocationList, recordRevocation, revocationStatus } = require('./revocations');
 const { listPreviousKeys, rotatePassportKey } = require('./keys');
 const { buildWebhookPayload, deliverWebhook } = require('./webhooks');
 
@@ -81,12 +81,26 @@ app.get('/api/audit', (req, res) => {
 });
 
 // --- Signed revocation list ---
-// GET /api/revocations → { format, issued_at, entries, count, public_key, signature }
+// GET /api/revocations → { format, issued_at, sequence, entries, count, public_key, signature }
+// Each entry: { sequence, passport_id, revoked_at, issued_at }; `sequence`
+// on the list is the highest entry sequence (0 when empty) — the
+// propagation watermark, covered by the signature.
 // Ed25519-signed by the server issuer key, so an offline verifier can
 // check it without trusting the server's word. A snapshot: only as fresh
 // as issued_at — fetch a fresh list for high-value checks.
 app.get('/api/revocations', (req, res) => {
   res.json(buildRevocationList(db, cryptoLib));
+});
+
+// GET /api/revocations/status — propagation monitoring (PRODUCTION.md
+// step 2). Latest sequence + its issued_at and age, and the propagation
+// lag estimate (now - issued_at of the list the origin serves). Unsigned:
+// it is for dashboards and alerts, not for verification decisions.
+// within_bound compares lag to REVOCATION_MAX_LAG_SECONDS (default 15).
+const REVOCATION_MAX_LAG_SECONDS = Number(process.env.REVOCATION_MAX_LAG_SECONDS) > 0
+  ? Number(process.env.REVOCATION_MAX_LAG_SECONDS) : 15;
+app.get('/api/revocations/status', (req, res) => {
+  res.json(revocationStatus(db, cryptoLib, { maxLagSeconds: REVOCATION_MAX_LAG_SECONDS }));
 });
 
 // --- Passports ---
@@ -181,9 +195,11 @@ app.post('/api/passports', requireApiKey, (req, res) => {
 app.post('/api/passports/:id/revoke', requireApiKey, (req, res) => {
   const row = getPassport(req.params.id);
   if (!row) return res.status(404).json({ error: 'passport_not_found' });
-  const now = new Date().toISOString();
-  db.prepare('UPDATE passports SET revoked_at = ? WHERE id = ?').run(now, req.params.id);
-  res.json(enrichPassport(getPassport(req.params.id)));
+  // Sequenced + idempotent: a repeat revoke keeps the original
+  // revoked_at and sequence. revocation_sequence lets the caller watch
+  // for that sequence to reach edges / caches.
+  const rev = recordRevocation(db, req.params.id);
+  res.json({ ...enrichPassport(getPassport(req.params.id)), revocation_sequence: Number(rev.sequence) });
 });
 
 // Renew a passport's expiry — extends from now, never shortens it.

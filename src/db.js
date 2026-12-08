@@ -87,6 +87,27 @@ function openDb(dbPath = DB_PATH) {
   if (!receiptCols.includes('booking_ref')) {
     db.exec('ALTER TABLE receipts ADD COLUMN booking_ref TEXT');
   }
+  // Revocation log (PRODUCTION.md step 2): every revocation gets a
+  // monotonic sequence number and an issued_at timestamp. AUTOINCREMENT
+  // guarantees a sequence is never reused, even after a row is deleted,
+  // so "highest sequence seen" is a safe propagation watermark.
+  // passport_id is UNIQUE: revocation is final, re-revoking is a no-op.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS revocations (
+      sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+      passport_id TEXT NOT NULL UNIQUE REFERENCES passports(id),
+      revoked_at TEXT NOT NULL,
+      issued_at TEXT NOT NULL
+    );
+  `);
+  // Backfill passports revoked before the log existed, in revocation
+  // order; issued_at = revoked_at (the best timestamp we have).
+  db.exec(`
+    INSERT INTO revocations (passport_id, revoked_at, issued_at)
+    SELECT id, revoked_at, revoked_at FROM passports
+    WHERE revoked_at IS NOT NULL AND id NOT IN (SELECT passport_id FROM revocations)
+    ORDER BY revoked_at, id;
+  `);
   return db;
 }
 

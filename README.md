@@ -142,7 +142,8 @@ Full docs: [`docs/API.md`](docs/API.md)
 | `GET` | `/api/receipts/:id` | One receipt — includes `verified_count` |
 | `GET` | `/api/receipts?passport_id=…` | Receipts for a passport |
 | `GET` | `/api/passports/:id/export` | Export bundle v2 for a verifier — public passport + all receipts + their verification status + the signed revocation list, read-only |
-| `GET` | `/api/revocations` | Signed revocation list — Ed25519-signed by the server issuer key, so offline verifiers can check revocation without calling the server |
+| `GET` | `/api/revocations` | Signed revocation list — Ed25519-signed by the server issuer key, so offline verifiers can check revocation without calling the server; every revocation has a monotonic `sequence` + `issued_at` |
+| `GET` | `/api/revocations/status` | Propagation monitoring — latest sequence, its `issued_at` and age, propagation lag, `within_bound` vs `REVOCATION_MAX_LAG_SECONDS` (default 15) |
 | `GET` | `/api/audit?limit=20` | Recent verification attempts with `{ total, verified, failed }` — no keys or payloads stored |
 | `POST` | `/api/verify` | Verify a passport / receipt — `VERIFIED` or `FAILED` with a reason — rate-limited, validated, and recorded in the audit trail |
 
@@ -217,6 +218,7 @@ Dockerfile      Node 24 slim image, data volume at /app/data, DEMO_SIGNING=0
 scripts/
   demo.js       One-command demo: receipt → VERIFIED → tamper → FAILED → audit → renew
   verify-receipt.js Offline verifier: check a receipt/bundle with no server, DB or private key
+  check-revocation-propagation.js  Propagation probe: fetch + verify the signed list, fail if lag > bound
   seed-alpha.js Nuitée Alpha seed: 10 fictional test travellers (cohort 'alpha'), idempotent
   alpha-cycle.js Nuitée Alpha booking cycle: book → pay → modify → cancel, each verified
 src/
@@ -244,6 +246,7 @@ test/
   export.test.js
   offline-verify.test.js
   revocations.test.js
+  revocation-propagation.test.js
   alpha.test.js
   demo.test.js
 docs/

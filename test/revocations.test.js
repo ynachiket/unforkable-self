@@ -33,7 +33,7 @@ async function get(p) {
 test('revocation list starts empty and its signature verifies', async () => {
   const list = await get('/api/revocations');
   assert.equal(list.status, 200);
-  assert.equal(list.data.format, 'unforkable-self-revocations/1');
+  assert.equal(list.data.format, 'unforkable-self-revocations/2');
   assert.deepEqual(list.data.entries, []);
   assert.equal(list.data.count, 0);
   assert.ok(list.data.issued_at);

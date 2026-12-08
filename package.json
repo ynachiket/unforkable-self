@@ -13,6 +13,7 @@
   "scripts": {
     "alpha:cycle": "node scripts/alpha-cycle.js",
     "alpha:seed": "node scripts/seed-alpha.js",
+    "check:revocations": "node scripts/check-revocation-propagation.js",
     "demo": "node scripts/demo.js",
     "verify:receipt": "node scripts/verify-receipt.js",
     "dev": "node src/server.js",

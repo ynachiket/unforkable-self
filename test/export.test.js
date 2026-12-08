@@ -41,7 +41,7 @@ test('export bundles the public passport, receipts and their verification status
   const exp = await get('/api/passports/maya-002/export');
   assert.equal(exp.status, 200);
   assert.equal(exp.data.format, 'unforkable-self-export/2');
-  assert.equal(exp.data.revocations.format, 'unforkable-self-revocations/1');
+  assert.equal(exp.data.revocations.format, 'unforkable-self-revocations/2');
   assert.ok(Array.isArray(exp.data.revocations.entries));
   assert.ok(exp.data.revocations.signature);
   assert.ok(exp.data.exported_at);

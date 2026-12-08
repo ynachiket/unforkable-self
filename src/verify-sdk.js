@@ -22,6 +22,15 @@
 //   verifyReceiptWithRevocations(receipt, publicKey, list, opts)     → Promise<result>
 //   createRevocationCache(opts)                                      → RevocationCache
 //
+// Revocation sequences (list format /2): every revocation carries a
+// monotonic sequence and the signed list carries the highest one. The
+// cache exposes the highest sequence it has seen (latestSequence()), never
+// accepts a list with a lower sequence than it holds (a rolled-back
+// server or replayed list), and every verdict from
+// verifyReceiptWithRevocations reports revocation_sequence — the
+// watermark the decision was made against (null without a list, or for a
+// legacy /1 list) — so an audit can show which revocations it knew about.
+//
 // `publicKey` is a PEM / base64 / hex public key, or a public passport
 // object (anything with public_key). With a passport the full server check
 // runs (src/verify.js: payload recomputed, hash, signature, mandate,
@@ -34,7 +43,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const cryptoLib = require('./crypto');
 const serverVerify = require('./verify');
-const { FORMAT: REVOCATION_FORMAT, verifyRevocationList, isRevokedInList } = require('./revocations');
+const { FORMAT: REVOCATION_FORMAT, verifyRevocationList, isRevokedInList, revocationSequence } = require('./revocations');
 
 const DEFAULT_MAX_AGE_MS = 15 * 60 * 1000;
 const DEFAULT_HIGH_VALUE_CENTS = 10000; // $100
@@ -230,14 +239,16 @@ function verifyReceipt(receipt, publicKey, opts = {}) {
 // its own public key, so without a pin anyone could mint a self-signed
 // "empty" list; pin the issuer key (opts.issuerPublicKey) in production.
 function checkRevocationList(list, { issuerPublicKey, now = Date.now(), clockSkewMs = DEFAULT_CLOCK_SKEW_MS } = {}) {
-  const sig = verifyRevocationList(list, cryptoLib);
-  if (!sig.valid) return sig;
-  if (issuerPublicKey) {
+  // Pin first: a list from the wrong signer is rejected as such, whatever
+  // its payload looks like.
+  if (issuerPublicKey && list && typeof list.public_key === 'string') {
     const pinned = normalisePublicKey(issuerPublicKey);
-    if (!pinned || pinned.trim() !== String(list.public_key).trim()) {
+    if (!pinned || pinned.trim() !== list.public_key.trim()) {
       return { valid: false, reason: 'revocation_list_integrity', detail: 'Revocation list is signed by a key other than the pinned issuer key.' };
     }
   }
+  const sig = verifyRevocationList(list, cryptoLib);
+  if (!sig.valid) return sig;
   const issuedMs = Date.parse(list.issued_at);
   if (!Number.isFinite(issuedMs)) {
     return { valid: false, reason: 'revocation_list_integrity', detail: 'Revocation list issued_at is not a valid timestamp.' };
@@ -267,6 +278,7 @@ class RevocationCache {
     this.list = null;
     this.fetchedAt = null;
     this.lastError = null;
+    this.maxSequenceSeen = null;
     if (cacheFile) this._loadFromDisk();
   }
 
@@ -277,6 +289,7 @@ class RevocationCache {
       if (checkRevocationList(list, { issuerPublicKey: this.issuerPublicKey, now: this.now() }).valid) {
         this.list = list;
         this.fetchedAt = stored.fetched_at || null;
+        this._noteSequence(list);
       }
     } catch { /* missing or corrupt cache — start empty */ }
   }
@@ -299,13 +312,34 @@ class RevocationCache {
     return this.ageMs() > this.maxAgeMs;
   }
 
+  _noteSequence(list) {
+    const seq = revocationSequence(list);
+    if (seq != null && (this.maxSequenceSeen == null || seq > this.maxSequenceSeen)) this.maxSequenceSeen = seq;
+  }
+
+  // Highest revocation sequence this cache has seen in a valid signed
+  // list (null if none, or only legacy /1 lists). The cache never holds a
+  // list below this watermark.
+  latestSequence() {
+    return this.maxSequenceSeen;
+  }
+
   // Accept a list obtained some other way (e.g. an export bundle).
   // Returns the check result; only valid, newer lists replace the cache.
   ingest(list) {
     const check = checkRevocationList(list, { issuerPublicKey: this.issuerPublicKey, now: this.now() });
     if (!check.valid) return check;
+    this._noteSequence(list);
     if (this.list && Date.parse(this.list.issued_at) > check.issued_ms) {
       return { valid: true, kept_newer: true };
+    }
+    // Sequence rollback: a validly signed list that knows about fewer
+    // revocations than the one we hold (server restored from an old
+    // backup, or a lagging edge) never replaces it, however new it looks.
+    const heldSeq = revocationSequence(this.list);
+    const newSeq = revocationSequence(list);
+    if (heldSeq != null && (newSeq == null || newSeq < heldSeq)) {
+      return { valid: true, kept_newer: true, sequence_regressed: true };
     }
     this.list = list;
     this.fetchedAt = new Date(this.now()).toISOString();
@@ -341,7 +375,7 @@ class RevocationCache {
   async get({ forceRefresh = false } = {}) {
     let refresh = null;
     if (forceRefresh || this.isStale()) refresh = await this.refresh();
-    return { list: this.list, stale: this.isStale(), age_ms: this.ageMs(), refresh };
+    return { list: this.list, stale: this.isStale(), age_ms: this.ageMs(), sequence: revocationSequence(this.list), refresh };
   }
 }
 
@@ -376,7 +410,7 @@ async function verifyReceiptWithRevocations(receipt, publicKey, revocationSource
     if (!check.valid) {
       return {
         verdict: 'FAILED', reason: check.reason, receipt_id: (receipt && receipt.id) || null,
-        detail: check.detail, checks: { revocation_list_integrity: false }, elapsed_ms: elapsed(),
+        detail: check.detail, checks: { revocation_list_integrity: false }, revocation_sequence: null, elapsed_ms: elapsed(),
       };
     }
   }
@@ -391,7 +425,7 @@ async function verifyReceiptWithRevocations(receipt, publicKey, revocationSource
     if (r.reason === 'revocation_list_integrity') {
       return {
         verdict: 'FAILED', reason: r.reason, receipt_id: (receipt && receipt.id) || null,
-        detail: r.detail, checks: { revocation_list_integrity: false }, elapsed_ms: elapsed(),
+        detail: r.detail, checks: { revocation_list_integrity: false }, revocation_sequence: null, elapsed_ms: elapsed(),
       };
     }
   }
@@ -400,6 +434,7 @@ async function verifyReceiptWithRevocations(receipt, publicKey, revocationSource
   const freshness = {
     revocation_list_issued_at: list ? list.issued_at : null,
     revocation_list_age_ms: Number.isFinite(ageMs) ? ageMs : null,
+    revocation_sequence: revocationSequence(list),
     stale_revocation_list: stale,
     value_tier: highValue ? 'high' : 'low',
   };
@@ -452,6 +487,7 @@ module.exports = {
   createRevocationCache,
   RevocationCache,
   checkRevocationList,
+  revocationSequence,
   normalisePublicKey,
   checkReceiptFields,
   receiptAmountCents,

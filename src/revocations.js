@@ -14,7 +14,15 @@
 // its issued_at — a verifier should fetch a fresh list for high-value
 // checks, and treat a stale list as a warning, not proof of liveness.
 
-const FORMAT = 'unforkable-self-revocations/1';
+// Format /2 (PRODUCTION.md step 2): every entry carries a monotonic
+// sequence number and issued_at, and the list carries the highest
+// sequence it contains — a propagation watermark. A verifier holding
+// sequence N knows it has every revocation up to N; lag is measured as
+// now - issued_at of the signed list. Format /1 lists (no sequences) still
+// verify, so caches and export bundles written before /2 keep working.
+const FORMAT = 'unforkable-self-revocations/2';
+const LEGACY_FORMAT = 'unforkable-self-revocations/1';
+const FORMATS = [FORMAT, LEGACY_FORMAT];
 
 function getOrCreateIssuerKey(db, cryptoLib) {
   db.exec(`
@@ -34,26 +42,78 @@ function getOrCreateIssuerKey(db, cryptoLib) {
   return db.prepare('SELECT * FROM issuer_key WHERE id = 1').get();
 }
 
-// Canonical payload: deterministic, so a verifier recomputes the exact
-// same string. Entries are sorted by passport_id.
+// Canonical payload, format /1 (legacy): deterministic, entries sorted
+// by passport_id. Kept so /1 lists cached or exported earlier verify.
 function canonicalRevocationPayload(issuedAt, entries) {
   const parts = ['revocations', issuedAt];
   for (const e of entries) parts.push(`${e.passport_id}:${e.revoked_at}`);
   return parts.join('|');
 }
 
-function buildRevocationList(db, cryptoLib) {
+// Canonical payload, format /2: a JSON array in a fixed field order, so
+// no field value (an id or timestamp containing ':' or '|') can make two
+// different lists sign the same bytes. Covers the list's issued_at, its
+// sequence watermark, and every entry's sequence / passport / revoked_at
+// / issued_at.
+function canonicalRevocationPayloadV2(issuedAt, sequence, entries) {
+  return `revocations/2|${JSON.stringify([
+    issuedAt, sequence,
+    entries.map((e) => [e.sequence, e.passport_id, e.revoked_at, e.issued_at]),
+  ])}`;
+}
+
+function canonicalPayloadFor(list) {
+  return list.format === LEGACY_FORMAT
+    ? canonicalRevocationPayload(list.issued_at, list.entries)
+    : canonicalRevocationPayloadV2(list.issued_at, list.sequence, list.entries);
+}
+
+// Record a revocation: set passports.revoked_at and append to the
+// sequenced log in one transaction. Idempotent — revoking an already
+// revoked passport keeps the original timestamp and sequence (revocation
+// is final; a repeat is not a new revocation). Returns the log row.
+function recordRevocation(db, passportId, now = new Date().toISOString()) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const existing = db.prepare('SELECT * FROM revocations WHERE passport_id = ?').get(passportId);
+    if (existing) {
+      db.exec('COMMIT');
+      return { ...existing, created: false };
+    }
+    db.prepare('UPDATE passports SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now, passportId);
+    const { revoked_at: revokedAt } = db.prepare('SELECT revoked_at FROM passports WHERE id = ?').get(passportId);
+    db.prepare('INSERT INTO revocations (passport_id, revoked_at, issued_at) VALUES (?, ?, ?)')
+      .run(passportId, revokedAt, now);
+    const row = db.prepare('SELECT * FROM revocations WHERE passport_id = ?').get(passportId);
+    db.exec('COMMIT');
+    return { ...row, created: true };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+function latestRevocation(db) {
+  return db.prepare('SELECT * FROM revocations ORDER BY sequence DESC LIMIT 1').get() || null;
+}
+
+// opts.now (ms or Date) — for tests / deterministic replays.
+function buildRevocationList(db, cryptoLib, opts = {}) {
   const key = getOrCreateIssuerKey(db, cryptoLib);
   const rows = db.prepare(
-    "SELECT id AS passport_id, revoked_at FROM passports WHERE revoked_at IS NOT NULL ORDER BY id",
+    'SELECT sequence, passport_id, revoked_at, issued_at FROM revocations ORDER BY sequence',
   ).all();
-  const entries = rows.map((r) => ({ passport_id: r.passport_id, revoked_at: r.revoked_at }));
-  const issuedAt = new Date().toISOString();
-  const payload = canonicalRevocationPayload(issuedAt, entries);
+  const entries = rows.map((r) => ({
+    sequence: Number(r.sequence), passport_id: r.passport_id, revoked_at: r.revoked_at, issued_at: r.issued_at,
+  }));
+  const sequence = entries.length ? entries[entries.length - 1].sequence : 0;
+  const issuedAt = new Date(opts.now != null ? opts.now : Date.now()).toISOString();
+  const payload = canonicalRevocationPayloadV2(issuedAt, sequence, entries);
   const signature = cryptoLib.signPayload(key.private_key, payload);
   return {
     format: FORMAT,
     issued_at: issuedAt,
+    sequence,
     entries,
     count: entries.length,
     public_key: key.public_key,
@@ -61,21 +121,73 @@ function buildRevocationList(db, cryptoLib) {
   };
 }
 
+// Propagation status at the origin. `now` in ms (default Date.now()).
+//   latest_sequence / issued_at  the newest revocation (0 / null if none)
+//   age_seconds                   now - that revocation's issued_at
+//   list_issued_at                issued_at of the signed list the origin
+//                                 serves right now (signed per request)
+//   propagation_lag_seconds       now - list_issued_at: how far behind the
+//                                 origin's list is. ~0 here because the
+//                                 origin signs on demand; downstream copies
+//                                 (edge caches, SDK caches) measure the same
+//                                 formula against the list they hold —
+//                                 scripts/check-revocation-propagation.js.
+function revocationStatus(db, cryptoLib, { now = Date.now(), maxLagSeconds = null } = {}) {
+  const latest = latestRevocation(db);
+  const list = buildRevocationList(db, cryptoLib, { now });
+  const secondsSince = (iso) => Math.max(0, (now - Date.parse(iso)) / 1000);
+  const lag = secondsSince(list.issued_at);
+  const status = {
+    latest_sequence: latest ? Number(latest.sequence) : 0,
+    latest_passport_id: latest ? latest.passport_id : null,
+    issued_at: latest ? latest.issued_at : null,
+    age_seconds: latest ? secondsSince(latest.issued_at) : null,
+    list_issued_at: list.issued_at,
+    list_sequence: list.sequence,
+    propagation_lag_seconds: lag,
+    count: list.count,
+    now: new Date(now).toISOString(),
+  };
+  if (maxLagSeconds != null) {
+    status.max_lag_seconds = maxLagSeconds;
+    status.within_bound = lag <= maxLagSeconds;
+  }
+  return status;
+}
+
 // Verify a revocation list offline: signature must check out against
 // the list's own embedded public key, over the canonical payload.
+// For /2 lists, sequences must also be positive integers, strictly
+// increasing, and the list watermark must equal the highest entry.
 // Returns { valid: true } or { valid: false, reason }.
 function verifyRevocationList(list, cryptoLib) {
-  if (!list || list.format !== FORMAT || !Array.isArray(list.entries)
+  const malformed = (detail = 'Revocation list is malformed.') => ({ valid: false, reason: 'revocation_list_integrity', detail });
+  if (!list || !FORMATS.includes(list.format) || !Array.isArray(list.entries)
     || typeof list.issued_at !== 'string' || typeof list.signature !== 'string'
     || typeof list.public_key !== 'string') {
-    return { valid: false, reason: 'revocation_list_integrity', detail: 'Revocation list is malformed.' };
+    return malformed();
   }
-  const payload = canonicalRevocationPayload(list.issued_at, list.entries);
-  const valid = cryptoLib.verifySignature(list.public_key, payload, list.signature);
+  if (list.format === FORMAT) {
+    if (!Number.isSafeInteger(list.sequence) || list.sequence < 0) return malformed('Revocation list sequence is not a non-negative integer.');
+    let prev = 0;
+    for (const e of list.entries) {
+      if (!e || !Number.isSafeInteger(e.sequence) || e.sequence <= prev) {
+        return malformed('Revocation list entry sequences are not strictly increasing positive integers.');
+      }
+      prev = e.sequence;
+    }
+    if (prev !== list.sequence) return malformed('Revocation list sequence does not match its newest entry.');
+  }
+  const valid = cryptoLib.verifySignature(list.public_key, canonicalPayloadFor(list), list.signature);
   if (!valid) {
     return { valid: false, reason: 'revocation_list_integrity', detail: 'Revocation list signature does not verify — the list was tampered with.' };
   }
   return { valid: true };
+}
+
+// The list's sequence watermark; null for a legacy /1 list (or no list).
+function revocationSequence(list) {
+  return list && Number.isSafeInteger(list.sequence) ? list.sequence : null;
 }
 
 function isRevokedInList(list, passportId) {
@@ -85,9 +197,17 @@ function isRevokedInList(list, passportId) {
 
 module.exports = {
   FORMAT,
+  LEGACY_FORMAT,
+  FORMATS,
   getOrCreateIssuerKey,
   canonicalRevocationPayload,
+  canonicalRevocationPayloadV2,
+  canonicalPayloadFor,
+  recordRevocation,
+  latestRevocation,
   buildRevocationList,
+  revocationStatus,
+  revocationSequence,
   verifyRevocationList,
   isRevokedInList,
 };
