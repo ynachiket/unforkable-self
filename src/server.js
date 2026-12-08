@@ -6,9 +6,12 @@ const cryptoLib = require('./crypto');
 const { openDb, publicPassport } = require('./db');
 const { seed } = require('./seed');
 const { verifyPassport, verifyReceipt } = require('./verify');
-const { createRateLimiter } = require('./rateLimit');
+const { createRateLimiter, createPerPassportRateLimiter } = require('./rateLimit');
 const { requireApiKey, isAuthEnabled } = require('./auth');
-const { validateReceiptBody, validateVerifyBody, validatePassportBody } = require('./validate');
+const { validateReceiptBody, validateVerifyBody, validatePassportBody, validateRenewBody } = require('./validate');
+const { logAttempt, listAttempts, countAttempts } = require('./audit');
+const { buildRevocationList } = require('./revocations');
+const { listPreviousKeys, rotatePassportKey } = require('./keys');
 
 const PORT = process.env.PORT || 3000;
 // Demo signing is OFF by default. Set DEMO_SIGNING=1 only for a local
@@ -31,15 +34,23 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
 
 // Rate limits: 60/min per IP per endpoint by default.
 // Override in tests / deploys with RATE_LIMIT_MAX / RATE_LIMIT_WINDOW_MS.
+// Plus a per-passport cap (default 10/min, shared across receipt creation
+// and verify attempts for that passport) — PER_PASSPORT_RATE_LIMIT_MAX /
+// PER_PASSPORT_RATE_LIMIT_WINDOW_MS. A 429 from either carries a `scope`
+// field: 'global' or 'per_passport'.
 const verifyLimiter = createRateLimiter();
 const receiptsLimiter = createRateLimiter();
+const rotateLimiter = createRateLimiter();
+const perPassportLimiter = createPerPassportRateLimiter();
 
 function getPassport(id) {
   return db.prepare('SELECT * FROM passports WHERE id = ?').get(id);
 }
 
-// Enrich a public passport with mandate spend/remaining and revocation
-// status, so the frontend can show them without a second call.
+// Enrich a public passport with mandate spend/remaining, revocation
+// status, and key-rotation history, so the frontend can show them
+// without a second call. previous_public_keys are public keys only —
+// the private keys of retired keys are never exposed.
 function enrichPassport(row) {
   if (!row) return null;
   const pub = publicPassport(row);
@@ -49,6 +60,10 @@ function enrichPassport(row) {
     ? Math.max(0, pub.mandate_max_amount - pub.mandate_spent)
     : null;
   pub.revoked = !!row.revoked_at;
+  const previous = listPreviousKeys(db, row.id);
+  pub.previous_public_keys = previous.map((k) => k.public_key);
+  pub.key_rotation_count = previous.length;
+  pub.key_rotated_at = row.key_rotated_at || null;
   return pub;
 }
 
@@ -56,12 +71,38 @@ function enrichPassport(row) {
 app.get('/api/health', (req, res) => {
   const passports = db.prepare('SELECT COUNT(*) AS n FROM passports').get().n;
   const receipts = db.prepare('SELECT COUNT(*) AS n FROM receipts').get().n;
-  res.json({ ok: true, service: 'unforkable-self', passports, receipts, demo_signing: DEMO_SIGNING, auth_enabled: isAuthEnabled(), time: new Date().toISOString() });
+  res.json({ ok: true, service: 'unforkable-self', passports, receipts, audit_attempts: countAttempts(db), demo_signing: DEMO_SIGNING, auth_enabled: isAuthEnabled(), time: new Date().toISOString() });
+});
+
+// --- Audit trail ---
+app.get('/api/audit', (req, res) => {
+  res.json(listAttempts(db, req.query.limit));
+});
+
+// --- Signed revocation list ---
+// GET /api/revocations → { format, issued_at, entries, count, public_key, signature }
+// Ed25519-signed by the server issuer key, so an offline verifier can
+// check it without trusting the server's word. A snapshot: only as fresh
+// as issued_at — fetch a fresh list for high-value checks.
+app.get('/api/revocations', (req, res) => {
+  res.json(buildRevocationList(db, cryptoLib));
 });
 
 // --- Passports ---
+// Default listing is the demo cohort only — alpha travellers are excluded
+// unless explicitly requested: ?cohort=alpha for the sandbox travellers,
+// ?cohort=all for everything. The frontend demo keeps showing the four
+// personas either way.
 app.get('/api/passports', (req, res) => {
-  const rows = db.prepare('SELECT * FROM passports ORDER BY passport_no').all();
+  const cohort = req.query.cohort;
+  let rows;
+  if (cohort === 'alpha') {
+    rows = db.prepare("SELECT * FROM passports WHERE cohort = 'alpha' ORDER BY passport_no").all();
+  } else if (cohort === 'all') {
+    rows = db.prepare('SELECT * FROM passports ORDER BY passport_no').all();
+  } else {
+    rows = db.prepare("SELECT * FROM passports WHERE cohort = 'demo' ORDER BY passport_no").all();
+  }
   res.json(rows.map(enrichPassport));
 });
 
@@ -69,6 +110,45 @@ app.get('/api/passports/:id', (req, res) => {
   const row = getPassport(req.params.id);
   if (!row) return res.status(404).json({ error: 'passport_not_found' });
   res.json(enrichPassport(row));
+});
+
+// Export bundle: everything a verifier (e.g. Nuitée) needs to check a
+// passport offline — the public passport view, every receipt, and each
+// receipt's verification status recomputed at export time. Read-only:
+// exporting never bumps verified_count and never writes audit entries.
+// The bundle carries signatures + hashes, so the verifier can re-check
+// them independently against the passport's public key.
+app.get('/api/passports/:id/export', (req, res) => {
+  const row = getPassport(req.params.id);
+  if (!row) return res.status(404).json({ error: 'passport_not_found' });
+  const receipts = db.prepare('SELECT * FROM receipts WHERE passport_id = ? ORDER BY created_at DESC').all(row.id);
+  // Receipts signed before a key rotation verify against the retired
+  // key — the export's verification status must reflect that, and the
+  // passport view above already carries previous_public_keys so an
+  // offline verifier has the full key history.
+  const previousKeys = listPreviousKeys(db, row.id);
+  const entries = receipts.map((receipt) => ({
+    ...receipt,
+    verification: verifyReceipt({ passport: row, receipt, previousKeys }),
+  }));
+  const verified = entries.filter((e) => e.verification.verdict === 'VERIFIED').length;
+  res.json({
+    format: 'unforkable-self-export/2',
+    exported_at: new Date().toISOString(),
+    passport: enrichPassport(row),
+    receipts: entries,
+    // Signed revocation list at export time, so an offline verifier can
+    // also know this passport was revoked — without calling the server.
+    // A revocation that happens *after* export is not in this snapshot;
+    // fetch GET /api/revocations fresh for high-value checks.
+    revocations: buildRevocationList(db, cryptoLib),
+    summary: {
+      receipt_count: entries.length,
+      verified,
+      failed: entries.length - verified,
+      total_verified_count: entries.reduce((sum, e) => sum + (e.verified_count || 0), 0),
+    },
+  });
 });
 
 app.post('/api/passports', requireApiKey, (req, res) => {
@@ -105,6 +185,44 @@ app.post('/api/passports/:id/revoke', requireApiKey, (req, res) => {
   res.json(enrichPassport(getPassport(req.params.id)));
 });
 
+// Renew a passport's expiry — extends from now, never shortens it.
+// Revoked passports cannot be renewed; renewing is the way back from
+// an expired (but not revoked) passport.
+app.post('/api/passports/:id/renew', requireApiKey, (req, res) => {
+  const row = getPassport(req.params.id);
+  if (!row) return res.status(404).json({ error: 'passport_not_found' });
+  if (row.revoked_at) return res.status(422).json({ error: 'revoked', detail: 'A revoked passport cannot be renewed. Issue a new one.' });
+  const v = validateRenewBody(req.body || {});
+  if (!v.ok) return res.status(400).json({ error: v.error, detail: v.detail });
+  const { expires_days, expires_at } = req.body;
+  const next = expires_at
+    ? new Date(expires_at).toISOString()
+    : new Date(Date.now() + Number(expires_days) * 24 * 3600 * 1000).toISOString();
+  db.prepare('UPDATE passports SET expires_at = ? WHERE id = ?').run(next, req.params.id);
+  res.json(enrichPassport(getPassport(req.params.id)));
+});
+
+// Rotate a passport's keypair — the recovery path for a lost device or
+// a suspected key compromise. Generates a fresh Ed25519 keypair, retires
+// the old public key into key history, and returns the public view with
+// the new public key. The new private key is NEVER returned (same rule
+// as issuance). Old receipts stay valid: they verify against the retired
+// key. New receipts are signed with the new key only. An expired
+// passport can rotate (rotation is not expiry — renew separately); a
+// revoked passport cannot — revocation is final.
+app.post('/api/passports/:id/rotate', requireApiKey, rotateLimiter, perPassportLimiter, (req, res) => {
+  const row = getPassport(req.params.id);
+  if (!row) return res.status(404).json({ error: 'passport_not_found' });
+  if (row.revoked_at) {
+    return res.status(409).json({
+      error: 'revoked',
+      detail: 'A revoked passport cannot rotate its key. Issue a new passport.',
+    });
+  }
+  rotatePassportKey(db, row, cryptoLib);
+  res.json(enrichPassport(getPassport(req.params.id)));
+});
+
 // Demo-only signing endpoint, gated behind DEMO_SIGNING=1 (default off).
 // Remove in production — keys must live on the holder's device.
 app.post('/api/passports/:id/sign', requireApiKey, (req, res) => {
@@ -122,10 +240,10 @@ app.post('/api/passports/:id/sign', requireApiKey, (req, res) => {
 });
 
 // --- Receipts (AP2-style) ---
-app.post('/api/receipts', requireApiKey, receiptsLimiter, (req, res) => {
+app.post('/api/receipts', requireApiKey, receiptsLimiter, perPassportLimiter, (req, res) => {
   const v = validateReceiptBody(req.body || {});
   if (!v.ok) return res.status(400).json({ error: v.error, detail: v.detail });
-  const { passport_id, action, instruction, merchant, amount, currency, scope } = req.body;
+  const { passport_id, action, instruction, merchant, amount, currency, scope, booking_ref } = req.body;
   const passport = getPassport(passport_id);
   if (!passport) return res.status(404).json({ error: 'passport_not_found' });
   // Mandate check before signing anything.
@@ -140,15 +258,15 @@ app.post('/api/receipts', requireApiKey, receiptsLimiter, (req, res) => {
     receipt_id: id, passport_id: passport.id, holder: passport.holder,
     agent: passport.attestor, instruction: instruction || '', action,
     merchant, amount: Number(amount), currency: currency || 'USD',
-    scope: scope || passport.mandate_scope,
+    scope: scope || passport.mandate_scope, booking_ref: booking_ref || undefined,
   });
   const hash = cryptoLib.sha256Hex(payload);
   const signature = cryptoLib.signPayload(passport.private_key, payload);
   const now = new Date().toISOString();
   db.prepare(`INSERT INTO receipts
-    (id, passport_id, action, instruction, merchant, amount, currency, scope, payload, hash, signature, created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-    id, passport.id, action, instruction || '', merchant, Number(amount), currency || 'USD',
+    (id, passport_id, action, booking_ref, instruction, merchant, amount, currency, scope, payload, hash, signature, created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    id, passport.id, action, booking_ref || null, instruction || '', merchant, Number(amount), currency || 'USD',
     scope || passport.mandate_scope, payload, hash, signature, now,
   );
   res.status(201).json(db.prepare('SELECT * FROM receipts WHERE id = ?').get(id));
@@ -171,7 +289,7 @@ app.get('/api/receipts', (req, res) => {
 // Body options:
 //   { passport_id, receipt_id, amount?, action? }  — verify a stored receipt (tamper test: pass a different amount)
 //   { passport_id, payload, signature, amount?, action? } — verify a raw signed payload
-app.post('/api/verify', requireApiKey, verifyLimiter, (req, res) => {
+app.post('/api/verify', requireApiKey, verifyLimiter, perPassportLimiter, (req, res) => {
   const v = validateVerifyBody(req.body || {});
   if (!v.ok) {
     const status = v.error === 'missing_fields' && !req.body?.passport_id ? 400 : 400;
@@ -180,14 +298,33 @@ app.post('/api/verify', requireApiKey, verifyLimiter, (req, res) => {
   }
   const { passport_id, receipt_id, payload, signature, amount, action } = req.body;
   const passport = getPassport(passport_id);
-  if (!passport) return res.status(404).json({ verdict: 'FAILED', reason: 'passport_not_found', detail: 'No passport with that id.', checks: { passport_exists: false } });
+  // Record the attempt in the audit trail, then return it.
+  // A successful receipt verification also bumps that receipt's
+  // verified_count — the tamper test (FAILED) must not.
+  const record = (result, status = 200) => {
+    logAttempt(db, {
+      passport_id, receipt_id: receipt_id || null,
+      verdict: result.verdict, reason: result.reason || null,
+      elapsed_ms: result.elapsed_ms,
+    });
+    if (result.verdict === 'VERIFIED' && receipt_id) {
+      db.prepare('UPDATE receipts SET verified_count = verified_count + 1 WHERE id = ?').run(receipt_id);
+    }
+    return res.status(status).json(result);
+  };
+  if (!passport) {
+    return record({ verdict: 'FAILED', reason: 'passport_not_found', detail: 'No passport with that id.', checks: { passport_exists: false }, elapsed_ms: 0 }, 404);
+  }
 
   if (receipt_id) {
     const receipt = db.prepare('SELECT * FROM receipts WHERE id = ? AND passport_id = ?').get(receipt_id, passport_id);
-    if (!receipt) return res.status(404).json({ verdict: 'FAILED', reason: 'receipt_not_found', detail: 'No receipt with that id for this passport.' });
-    return res.json(verifyReceipt({ passport, receipt, amount, action }));
+    if (!receipt) {
+      return record({ verdict: 'FAILED', reason: 'receipt_not_found', detail: 'No receipt with that id for this passport.', elapsed_ms: 0 }, 404);
+    }
+    // Receipts signed before a key rotation verify against the retired key.
+    return record(verifyReceipt({ passport, receipt, amount, action, previousKeys: listPreviousKeys(db, passport_id) }));
   }
-  return res.json(verifyPassport({ passport, payload, signature, amount, action }));
+  return record(verifyPassport({ passport, payload, signature, amount, action, previousKeys: listPreviousKeys(db, passport_id) }));
 });
 
 app.get('/api/docs', (req, res) => res.redirect('/docs/API.md'));
