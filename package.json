@@ -14,6 +14,7 @@
     "alpha:cycle": "node scripts/alpha-cycle.js",
     "alpha:seed": "node scripts/seed-alpha.js",
     "demo": "node scripts/demo.js",
+    "verify:receipt": "node scripts/verify-receipt.js",
     "dev": "node src/server.js",
     "start": "node src/server.js",
     "test": "node --test test/*.test.js"
