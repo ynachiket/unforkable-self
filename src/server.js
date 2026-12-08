@@ -14,6 +14,7 @@ const { buildRevocationList, recordRevocation, revocationStatus } = require('./r
 const { listPreviousKeys, rotatePassportKey } = require('./keys');
 const { buildWebhookPayload, deliverWebhook } = require('./webhooks');
 const { createKeyStoreFromEnv } = require('./keystore');
+const idempotency = require('./idempotency');
 
 const PORT = process.env.PORT || 3000;
 // Demo signing is OFF by default. Set DEMO_SIGNING=1 only for a local
@@ -89,7 +90,9 @@ app.get('/api/health', (req, res) => {
 
 // --- Audit trail ---
 app.get('/api/audit', (req, res) => {
-  res.json(listAttempts(db, req.query.limit));
+  // Entries carry prev_hash + entry_hash; `chain` reports the head so an
+  // external party can witness it (scripts/verify-audit.js --expect-head).
+  res.json(listAttempts(db, req.query.limit, req.query.after_id));
 });
 
 // --- Signed revocation list ---
@@ -273,6 +276,32 @@ app.post('/api/receipts', requireApiKey, receiptsLimiter, perPassportLimiter, (r
   const v = validateReceiptBody(req.body || {});
   if (!v.ok) return res.status(400).json({ error: v.error, detail: v.detail });
   const { passport_id, action, instruction, merchant, amount, currency, scope, booking_ref, callback_url } = req.body;
+  // Idempotency (PRODUCTION.md step 4): same key + same request → the
+  // original receipt, nothing re-signed or re-charged; same key + a
+  // different request → 409. Checked before any mandate/state check so a
+  // retry still returns the original even if the mandate is now spent.
+  const ik = idempotency.extractIdempotencyKey(req);
+  if (!ik.ok) return res.status(400).json({ error: ik.error, detail: ik.detail });
+  const idemScope = idempotency.callerScope(req);
+  const reqHash = ik.key ? idempotency.requestHash(req.body) : null;
+  if (ik.key) {
+    idempotency.purgeExpired(db);
+    const prior = idempotency.lookup(db, idemScope, ik.key);
+    if (prior) {
+      if (prior.request_hash !== reqHash) {
+        return res.status(409).json({
+          error: 'idempotency_key_conflict',
+          detail: 'This idempotency key was already used for a different request. Use a new key for a new receipt.',
+          receipt_id: prior.receipt_id,
+        });
+      }
+      const original = db.prepare('SELECT * FROM receipts WHERE id = ?').get(prior.receipt_id);
+      if (original) {
+        res.set('Idempotent-Replayed', 'true');
+        return res.status(200).json(original);
+      }
+    }
+  }
   const passport = getPassport(passport_id);
   if (!passport) return res.status(404).json({ error: 'passport_not_found' });
   // Mandate check before signing anything.
@@ -282,7 +311,8 @@ app.post('/api/receipts', requireApiKey, receiptsLimiter, perPassportLimiter, (r
   if (passport.revoked_at) return res.status(422).json({ error: 'revoked', detail: 'Passport is revoked' });
   if (new Date(passport.expires_at) <= new Date()) return res.status(422).json({ error: 'expired', detail: 'Passport is expired' });
 
-  const id = `RCP-${passport.passport_no}-${Date.now().toString(36).toUpperCase()}`;
+  // Random suffix: two receipts in the same millisecond must not collide.
+  const id = `RCP-${passport.passport_no}-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
   const payload = cryptoLib.canonicalPayload({
     receipt_id: id, passport_id: passport.id, holder: passport.holder,
     agent: passport.attestor, instruction: instruction || '', action,
@@ -292,12 +322,26 @@ app.post('/api/receipts', requireApiKey, receiptsLimiter, perPassportLimiter, (r
   const hash = cryptoLib.sha256Hex(payload);
   const signature = cryptoLib.signPayload(passport.private_key, payload);
   const now = new Date().toISOString();
-  db.prepare(`INSERT INTO receipts
-    (id, passport_id, action, booking_ref, instruction, merchant, amount, currency, scope, payload, hash, signature, created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-    id, passport.id, action, booking_ref || null, instruction || '', merchant, Number(amount), currency || 'USD',
-    scope || passport.mandate_scope, payload, hash, signature, now,
-  );
+  // Receipt row + idempotency key commit together: a crash can't leave a
+  // receipt without its key (which would let a retry create a second one).
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`INSERT INTO receipts
+      (id, passport_id, action, booking_ref, instruction, merchant, amount, currency, scope, payload, hash, signature, created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      id, passport.id, action, booking_ref || null, instruction || '', merchant, Number(amount), currency || 'USD',
+      scope || passport.mandate_scope, payload, hash, signature, now,
+    );
+    if (ik.key) idempotency.record(db, { scope: idemScope, key: ik.key, hash: reqHash, receiptId: id });
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* already rolled back */ }
+    if (/UNIQUE|PRIMARY KEY/i.test(err.message)) {
+      // Duplicate receipt IDs are rejected, never overwritten.
+      return res.status(409).json({ error: 'duplicate_receipt_id', detail: 'A receipt with this id already exists; retry the request.' });
+    }
+    throw err;
+  }
   const receipt = db.prepare('SELECT * FROM receipts WHERE id = ?').get(id);
   // Webhook (optional): POST the signed receipt to callback_url, fire
   // and forget — a slow/down callback must never fail or delay receipt

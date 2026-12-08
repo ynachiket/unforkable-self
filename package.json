@@ -16,6 +16,7 @@
     "check:revocations": "node scripts/check-revocation-propagation.js",
     "rotate:issuer-key": "node scripts/rotate-issuer-key.js",
     "demo": "node scripts/demo.js",
+    "verify:audit": "node scripts/verify-audit.js",
     "verify:receipt": "node scripts/verify-receipt.js",
     "dev": "DEMO_KEY_CUSTODY=1 node src/server.js",
     "start": "node src/server.js",

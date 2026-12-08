@@ -108,6 +108,41 @@ function openDb(dbPath = DB_PATH) {
     WHERE revoked_at IS NOT NULL AND id NOT IN (SELECT passport_id FROM revocations)
     ORDER BY revoked_at, id;
   `);
+  // Idempotency keys (PRODUCTION.md step 4): a retried receipt creation
+  // with the same key returns the original receipt. Scoped per caller
+  // (API-key fingerprint), 24h TTL via expires_at. See src/idempotency.js.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      scope TEXT NOT NULL,
+      idem_key TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      receipt_id TEXT NOT NULL REFERENCES receipts(id),
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      PRIMARY KEY (scope, idem_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON idempotency_keys(expires_at);
+  `);
+  // Tamper-evident audit (PRODUCTION.md step 4): every verify_attempts
+  // row carries prev_hash + entry_hash, a SHA-256 chain (src/audit.js).
+  // Rows written before the chain existed are chained once, here, in id
+  // order — the chain attests to them from migration time onwards.
+  const auditCols = db.prepare('PRAGMA table_info(verify_attempts)').all().map((c) => c.name);
+  if (!auditCols.includes('prev_hash')) db.exec('ALTER TABLE verify_attempts ADD COLUMN prev_hash TEXT');
+  if (!auditCols.includes('entry_hash')) db.exec('ALTER TABLE verify_attempts ADD COLUMN entry_hash TEXT');
+  require('./audit').backfillChain(db);
+  // Append-only at the storage layer: UPDATE / DELETE on a chained entry
+  // is refused. This stops accidental edits through the app or a stray
+  // SQL session; someone who drops the triggers (raw file access) is
+  // caught by the hash chain instead — npm run verify:audit.
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS verify_attempts_no_update
+    BEFORE UPDATE ON verify_attempts WHEN OLD.entry_hash IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+    CREATE TRIGGER IF NOT EXISTS verify_attempts_no_delete
+    BEFORE DELETE ON verify_attempts
+    BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
+  `);
   return db;
 }
 

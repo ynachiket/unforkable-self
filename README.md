@@ -143,7 +143,7 @@ Full docs: [`docs/API.md`](docs/API.md)
 | `POST` | `/api/passports/:id/renew` | Renew a passport — body `{ "expires_days": 365 }` or `{ "expires_at": "<ISO date>" }`. Revoked passports return `422 revoked` |
 | `POST` | `/api/passports/:id/rotate` | Rotate a passport's keypair — new Ed25519 key, old public key kept in history. Old receipts stay valid; revoked passports return `409 revoked` |
 | `POST` | `/api/passports/:id/sign` | **Demo only, gated:** sign a payload — only when `DEMO_SIGNING=1`, otherwise 403 |
-| `POST` | `/api/receipts` | Create an AP2-style signed receipt — rate-limited, validated; optional `callback_url` posts the signed receipt to your server |
+| `POST` | `/api/receipts` | Create an AP2-style signed receipt — rate-limited, validated, idempotent with an `Idempotency-Key` header (retry → original receipt, reused key for a different request → `409`); optional `callback_url` posts the signed receipt to your server |
 | `GET` | `/api/receipts/:id` | One receipt — includes `verified_count` |
 | `GET` | `/api/receipts?passport_id=…` | Receipts for a passport |
 | `GET` | `/api/passports/:id/export` | Export bundle v2 for a verifier — public passport + all receipts + their verification status + the signed revocation list, read-only |
@@ -224,6 +224,7 @@ scripts/
   demo.js       One-command demo: receipt → VERIFIED → tamper → FAILED → audit → renew
   verify-receipt.js Offline verifier: check a receipt/bundle with no server, DB or private key
   check-revocation-propagation.js  Propagation probe: fetch + verify the signed list, fail if lag > bound
+  verify-audit.js   Audit chain replay: fail if any entry was edited, deleted, reordered or truncated
   rotate-issuer-key.js  Issuer key rotation drill: new key, re-signed list, old lists still verify
   seed-alpha.js Nuitée Alpha seed: 10 fictional test travellers (cohort 'alpha'), idempotent
   alpha-cycle.js Nuitée Alpha booking cycle: book → pay → modify → cancel, each verified
@@ -231,12 +232,13 @@ src/
   server.js     Express app, static frontend, API routes
   alpha.js      Nuitée Alpha travellers + idempotent seed + the test-stay cycle definition
   auth.js       Optional API-key auth (API_KEYS env, X-API-Key header); failures logged without the key
-  audit.js      Audit trail: record + list verification attempts
+  audit.js      Audit trail: SHA-256 hash-chained verification attempts, chain replay/verify
+  idempotency.js Idempotency keys for receipt creation (per-caller scope, request hash, 24h TTL)
   revocations.js Signed revocation list: canonical payload, build + verify (signs via a KeyStore)
   keystore.js   Issuer key custody: KeyStore interface, EnvKeyStore, FileKeyStore (demo only)
   threshold.js  Threshold signing stub: 2-of-3 Shamir split of the demo issuer key, FROST design notes
   webhooks.js   Receipt webhooks: callback URL validation, signed payload, fire-and-forget delivery
-  db.js         SQLite (node:sqlite) — passports, receipts, verify_attempts
+  db.js         SQLite (node:sqlite) — passports, receipts, verify_attempts (append-only), idempotency_keys
   crypto.js     Ed25519 keys, canonical payload, SHA-256, sign/verify
   seed.js       The four illustrative personas
   verify.js     Verification logic (signature, mandate, expiry, revocation, receipt)

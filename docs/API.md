@@ -135,8 +135,12 @@ SDK: `RevocationCache#latestSequence()` is the highest sequence it has seen; the
 
 ## Audit trail
 
-### `GET /api/audit?limit=20`
-Every `POST /api/verify` outcome is recorded — including failed lookups (`passport_not_found`, `receipt_not_found`) — with verdict, reason, and `elapsed_ms`. No keys or payloads are stored. Response: `{ attempts: [{ id, passport_id, receipt_id, verdict, reason, elapsed_ms, created_at }], total, verified, failed }`, most recent first. `limit` defaults to 20, max 100. `GET /api/health` also reports `audit_attempts`.
+### `GET /api/audit?limit=20` / `GET /api/audit?after_id=N&limit=100`
+Every `POST /api/verify` outcome is recorded — including failed lookups (`passport_not_found`, `receipt_not_found`) — with verdict, reason, and `elapsed_ms`. No keys or payloads are stored. Response: `{ attempts: [{ id, passport_id, receipt_id, verdict, reason, elapsed_ms, created_at, prev_hash, entry_hash }], total, verified, failed, chain: { algorithm, genesis_hash, head_id, head_hash, last_issued_id } }`, most recent first. With `after_id`, entries come oldest-first starting after that id (replay / pagination). `limit` defaults to 20, max 100. `GET /api/health` also reports `audit_attempts`.
+
+**Tamper-evident (hash chain, `sha256-chain/1`).** `entry_hash = SHA-256(prev_hash + payload)`, where `payload` is the JSON array `[id, passport_id, receipt_id, verdict, reason, elapsed_ms, created_at]` and the first entry's `prev_hash` is 64 zeros. Editing an entry breaks its hash; deleting or reordering breaks the next link and the id sequence; dropping the newest entries is caught against the highest id ever issued (`last_issued_id`). SQLite triggers refuse `UPDATE`/`DELETE` on the log. Corrections are made by appending, never by editing.
+
+`npm run verify:audit` replays the chain — from the local DB (`--db <file>`, opened read-only) or over HTTP (`--url <base>`) — and exits `1` on any break (`entry_hash_mismatch`, `prev_hash_mismatch`, `id_gap`, `id_out_of_order`, `tail_truncated`, `missing_hash`), `2` on usage errors. A chain rewritten end-to-end by someone with write access stays internally consistent, so record `chain.head_id:head_hash` somewhere they can't edit and check it with `--expect-head <id>:<hash>`.
 
 Receipts carry `verified_count`, bumped only when a verification **succeeds** — a tampered (failed) attempt does not count.
 
@@ -163,6 +167,13 @@ Server checks mandate / expiry / revocation **before** signing, then:
 - `signature` = Ed25519 signature of the payload with the passport private key
 
 Returns `201` with the receipt. `422 mandate_exceeded` if amount > mandate max.
+
+**Idempotency.** Send an `Idempotency-Key` header (or an `idempotency_key` body field — same value if you send both; 1–255 printable ASCII, no spaces) to make retries safe:
+- same key + same request → `200` with the **original** receipt (same `id`, same signature) and an `Idempotent-Replayed: true` header — nothing is re-signed, no second receipt, no second charge against the mandate, no second webhook;
+- same key + a different request → `409 { error: "idempotency_key_conflict", receipt_id }` (the receipt the key already belongs to);
+- no key → every request creates a new receipt.
+
+"Same request" means the same `passport_id, action, instruction, merchant, amount, currency, scope, booking_ref, callback_url` (canonical JSON, SHA-256 — key order and whitespace don't matter; absent = `null`). Keys are scoped per caller (a fingerprint of the `X-API-Key`, never the key itself), stored in `idempotency_keys` with the request hash and receipt ID, and expire after 24h (`IDEMPOTENCY_TTL_MS`); after that the key is free again. Only successful creations are recorded — a request rejected with `4xx` stores nothing, so it can be fixed and retried under the same key. Receipt IDs carry a random suffix, and a duplicate receipt ID is rejected (`409 duplicate_receipt_id`), never overwritten.
 
 ### Receipt webhooks — optional `callback_url`
 
