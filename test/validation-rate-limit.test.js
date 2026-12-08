@@ -55,5 +55,6 @@ test('rate limiting returns 429 after the limit', async () => {
   const limited = await post('/api/verify', { passport_id: 'maya-002', receipt_id: 'nope' });
   assert.equal(limited.status, 429);
   assert.equal(limited.data.error, 'rate_limited');
+  assert.equal(limited.data.scope, 'global', 'this 429 must come from the global per-IP limiter, not the per-passport one (cap 10, only 4 Maya attempts here)');
   assert.ok(typeof limited.data.retry_after_seconds === 'number');
 });
