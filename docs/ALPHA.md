@@ -3,7 +3,9 @@
 **Scope:** 1 hotel (sandbox test property), 10 test travellers, 2 weeks.
 **Status:** prep complete in this repo; the Alpha has not started — it starts
 when Nuitée points its sandbox at a running instance and the seed below is run
-against that instance's DB.
+against that instance's DB. Local head `bbcdb67`, tests 59/59, demo + alpha
+cycle pass. GitHub lags behind local (partial push in progress) — do not
+share the repo link as the Alpha source until the push clears.
 
 Everything here is test data. The 10 travellers are fictional
 ("Alpha Traveller 01 (test)" … "Alpha Traveller 10 (test)"), the hotel is a
@@ -94,10 +96,24 @@ before `booking_ref` existed verify exactly as before — the field is only
 added to the payload when present. Tamper test: verify a receipt with a
 changed amount (e.g. `"amount": 999`) → `FAILED / receipt_integrity`.
 
-A verifier that wants everything offline can pull the export bundle:
+A verifier that wants everything offline can pull the export bundle and
+check it with no server at all:
 
 ```bash
-curl -s http://localhost:3000/api/passports/alpha-01/export
+curl -s http://localhost:3000/api/passports/alpha-01/export > bundle.json
+npm run verify:receipt -- --receipt bundle.json
+# → VERIFIED — all 4 receipts verified offline.
+```
+
+Revocation is covered offline too. Export bundles are v2 and carry the
+signed revocation list; a verifier can also fetch it fresh:
+
+```bash
+curl -s http://localhost:3000/api/revocations > revocations.json
+npm run verify:receipt -- --receipt bundle.json --revocations revocations.json
+# A passport revoked after the bundle was exported still fails as
+# `revoked` — even with a stale passport JSON. A tampered list fails as
+# `revocation_list_integrity` instead of silently passing.
 ```
 
 ## Success measures (from the roadmap)
