@@ -56,7 +56,7 @@ Chaos testing is part of the routine, not a one-off: regularly kill regions, kil
 
 ## Build order
 
-1. **Offline-first verification as the default** — merchant SDK / verifier library around `scripts/verify-receipt.js`, with signed revocation-list caching and the freshness bound. *(Partly built: offline script + signed list exist; the SDK and freshness policy are next.)*
+1. **Offline-first verification as the default** — merchant SDK / verifier library around `scripts/verify-receipt.js`, with signed revocation-list caching and the freshness bound. *(Built: `src/verify-sdk.js` — `verifyReceipt`, `verifyReceiptWithRevocations`, `createRevocationCache` with signature-checked, disk-cached, rollback-protected lists, optional issuer-key pinning, and the 15-minute / $100 freshness policy; `scripts/verify-receipt.js` is now a thin CLI over it. Tests: `test/verify-sdk.test.js`.)*
 2. **Revocation propagation** — seconds, globally, with lag measured and alerted on.
 3. **Key custody** — HSM/KMS for the issuer key, threshold signing, routine rotation drills. Holder keys stay on the holder's device.
 4. **Idempotency + immutable audit** — duplicate receipt IDs rejected, audit log tamper-evident.

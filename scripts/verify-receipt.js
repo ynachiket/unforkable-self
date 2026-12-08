@@ -42,14 +42,18 @@
 // mandate and the receipt's own field consistency; expiry can't be checked
 // without the passport, and the output says so.
 //
+// The verification logic lives in the SDK (src/verify-sdk.js) — this
+// script is a thin CLI over verifyReceipt / verifyReceiptWithRevocations.
+// When a revocation list is present (--revocations, or the one an export
+// bundle carries) the freshness bound applies: a list older than
+// --max-age-minutes (default 15) fails high-value receipts (>= $100 by
+// default) closed with revocation_list_stale, and lets low-value ones
+// through with stale_revocation_list: true and a warning.
+//
 // Exit codes: 0 = VERIFIED, 1 = FAILED (with a specific reason), 2 = usage
 // or input error (missing file, bad JSON, private key supplied, …).
-const crypto = require('node:crypto');
 const fs = require('node:fs');
-const { verifyReceipt } = require('../src/verify');
-const cryptoLib = require('../src/crypto');
-const { verifyRevocationList, isRevokedInList } = require('../src/revocations');
-
+const sdk = require('../src/verify-sdk');
 const USAGE = `Usage:
   node scripts/verify-receipt.js --receipt <receipt.json> --passport <passport.json>
   node scripts/verify-receipt.js --receipt <receipt.json> --public-key <key> [--mandate <amount>]
@@ -66,6 +70,10 @@ Options:
                        (JSON array inline, or a file with one; --key-history is an alias)
   --revocations <file> signed revocation list (GET /api/revocations, or the
                        revocations field of an export bundle)
+  --max-age-minutes <n>  revocation-list freshness bound (default 15)
+  --high-value-cents <n> value tier threshold in cents (default 10000 = $100);
+                       a stale list fails high-value receipts closed
+                       (revocation_list_stale) and warns on low-value ones
   --json               machine-readable output
   --help               this help
 
@@ -76,7 +84,8 @@ function failUsage(message) {
   process.exit(2);
 }
 
-const FLAGS = ['--receipt', '--passport', '--public-key', '--mandate', '--receipt-id', '--revocations', '--previous-keys', '--key-history', '--json', '--help', '-h'];
+const VALUE_FLAGS = ['--receipt', '--passport', '--public-key', '--mandate', '--receipt-id', '--revocations', '--previous-keys', '--key-history', '--max-age-minutes', '--high-value-cents'];
+const FLAGS = [...VALUE_FLAGS, '--json', '--help', '-h'];
 
 function parseArgs(argv) {
   const opts = {};
@@ -84,7 +93,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') { console.log(USAGE); process.exit(0); }
     if (arg === '--json') { opts.json = true; continue; }
-    const name = FLAGS.slice(0, 8).find((flag) => arg === flag);
+    const name = VALUE_FLAGS.find((flag) => arg === flag);
     if (!name) failUsage(`unknown argument: ${arg}`);
     const value = argv[i + 1];
     // A value that is itself a known flag means the value is missing.
@@ -121,32 +130,15 @@ function rejectPrivateKeys(obj, label) {
   }
 }
 
-// Normalise a public key supplied as PEM, base64(PEM), base64(DER SPKI)
-// or hex(DER SPKI) into PEM. Returns null when it cannot be parsed.
+// Normalise a public key (PEM, base64 or hex) — the SDK does the work;
+// the CLI turns a refused private key into a usage error.
 function normalisePublicKey(input) {
-  if (!input) return null;
-  if (/PRIVATE KEY/i.test(input)) failUsage('--public-key looks like a private key — verification never needs one.');
-  const trimmed = input.trim();
-  if (trimmed.startsWith('-----BEGIN PUBLIC KEY-----')) return trimmed;
-  const tryDer = (buf) => {
-    try {
-      return crypto.createPublicKey({ key: buf, format: 'der', type: 'spki' })
-        .export({ type: 'spki', format: 'pem' });
-    } catch { return null; }
-  };
-  // base64 of a PEM, or base64 of DER
-  if (/^[A-Za-z0-9+/=\s]+$/.test(trimmed)) {
-    const decoded = Buffer.from(trimmed.replace(/\s/g, ''), 'base64').toString('utf8');
-    if (decoded.startsWith('-----BEGIN PUBLIC KEY-----')) return decoded;
-    const pem = tryDer(Buffer.from(trimmed.replace(/\s/g, ''), 'base64'));
-    if (pem) return pem;
+  try {
+    return sdk.normalisePublicKey(input);
+  } catch (err) {
+    if (err instanceof sdk.VerifyInputError) failUsage(`--public-key: ${err.message}`);
+    throw err;
   }
-  // hex of DER
-  if (/^[0-9a-fA-F]+$/.test(trimmed) && trimmed.length % 2 === 0) {
-    const pem = tryDer(Buffer.from(trimmed, 'hex'));
-    if (pem) return pem;
-  }
-  return null;
 }
 
 // Parse a --previous-keys / --key-history value: either a JSON array
@@ -184,124 +176,17 @@ function isBundle(obj) {
   return obj && (obj.format === 'unforkable-self-export/1' || obj.format === 'unforkable-self-export/2') && obj.passport && Array.isArray(obj.receipts);
 }
 
-// The receipt's own fields must be self-consistent before any crypto runs:
-// a receipt missing its hash, signature or amount is not verifiable, and
-// one whose passport_id disagrees with the passport is not this passport's.
-function checkReceiptFields(receipt, passport) {
-  const problems = [];
-  for (const field of ['id', 'passport_id', 'action', 'merchant', 'amount', 'currency', 'scope', 'payload', 'hash', 'signature']) {
-    if (receipt[field] == null || receipt[field] === '') problems.push(`missing field: ${field}`);
-  }
-  if (receipt.amount != null && (!Number.isFinite(Number(receipt.amount)) || Number(receipt.amount) < 0)) {
-    problems.push(`amount is not a non-negative number: ${receipt.amount}`);
-  }
-  if (receipt.hash != null && !/^[0-9a-f]{64}$/i.test(String(receipt.hash))) {
-    problems.push('hash is not a 64-char hex SHA-256');
-  }
-  if (passport && receipt.passport_id !== passport.id) {
-    problems.push(`receipt passport_id ${receipt.passport_id} does not match passport ${passport.id}`);
-  }
-  return problems;
-}
-
-// Full offline verification of one receipt.
-// With a passport object: the same verifyReceipt() the server runs —
-// payload recomputed from the fields, hash + signature + mandate +
-// expiry + revocation. With only a bare public key: the stored payload
-// is checked (hash, then signature over it), plus mandate and fields;
-// expiry is unknowable and reported as skipped, not passed.
-// `previousKeys` (retired public keys, rotation order) are tried after
-// the current key, so receipts signed before a rotation still verify —
-// and the result reports which key verified them (verified_with_key).
-function verifyOne({ receipt, passport, publicKeyPem, mandate, revocations, previousKeys = [] }) {
-  const start = process.hrtime.bigint();
-  const elapsed = () => Number(process.hrtime.bigint() - start) / 1e6;
-  const fieldProblems = checkReceiptFields(receipt, passport);
-  if (fieldProblems.length) {
-    return {
-      verdict: 'FAILED', reason: 'receipt_integrity', receipt_id: receipt.id || null,
-      detail: `Receipt fields are inconsistent: ${fieldProblems.join('; ')}`,
-      checks: { receipt_integrity: false }, elapsed_ms: elapsed(),
-    };
-  }
-  // Signed revocation list, if supplied: check the list's own signature
-  // first (a tampered list fails everything), then whether this passport
-  // is on it. This catches revocations that happened after the passport
-  // JSON / bundle was exported.
+// One receipt, via the SDK (src/verify-sdk.js): with a revocation list,
+// verifyReceiptWithRevocations applies the list's signature check and the
+// freshness policy; without one, plain offline verifyReceipt.
+async function verifyOne({ receipt, passport, publicKeyPem, mandate, revocations, previousKeys = [], maxAgeMs, highValueCents }) {
+  const opts = { passport, mandate, previousKeys };
+  const key = passport ? passport : publicKeyPem;
+  if (passport && publicKeyPem) opts.passport = { ...passport, public_key: publicKeyPem };
   if (revocations) {
-    const listCheck = verifyRevocationList(revocations, cryptoLib);
-    if (!listCheck.valid) {
-      return {
-        verdict: 'FAILED', reason: listCheck.reason, receipt_id: receipt.id,
-        detail: listCheck.detail,
-        checks: { receipt_integrity: false }, elapsed_ms: elapsed(),
-      };
-    }
-    const entry = isRevokedInList(revocations, receipt.passport_id);
-    if (entry) {
-      return {
-        verdict: 'FAILED', reason: 'revoked', receipt_id: receipt.id,
-        detail: `Passport ${receipt.passport_id} was revoked at ${entry.revoked_at} (signed revocation list, issued ${revocations.issued_at}).`,
-        checks: { passport_exists: true, key_registration: true, signature: false, live_attestation: true, mandate: false, expiry: true, revocation: false, receipt_integrity: true },
-        elapsed_ms: elapsed(),
-      };
-    }
+    return sdk.verifyReceiptWithRevocations(receipt, opts.passport || key, revocations, { ...opts, maxAgeMs, highValueCents });
   }
-  if (passport) {
-    const candidate = { ...passport };
-    if (mandate != null) candidate.mandate_max_amount = mandate;
-    const result = verifyReceipt({ passport: candidate, receipt, previousKeys });
-    result.receipt_id = receipt.id;
-    return result;
-  }
-  // Bare public key only: try the current key, then each previous key.
-  const checks = { receipt_integrity: false, signature: false, mandate: false, expiry: null };
-  if (cryptoLib.sha256Hex(receipt.payload) !== receipt.hash) {
-    return {
-      verdict: 'FAILED', reason: 'receipt_integrity', receipt_id: receipt.id,
-      detail: 'Receipt hash does not match SHA-256 of the stored payload — the receipt was changed after signing.',
-      checks, elapsed_ms: elapsed(),
-    };
-  }
-  checks.receipt_integrity = true;
-  const candidates = [{ pem: publicKeyPem, label: 'current' }];
-  for (const pem of previousKeys) {
-    if (pem !== publicKeyPem) candidates.push({ pem, label: cryptoLib.fingerprint(pem) });
-  }
-  let matched = null;
-  for (const candidate of candidates) {
-    if (cryptoLib.verifySignature(candidate.pem, receipt.payload, receipt.signature)) {
-      matched = candidate;
-      break;
-    }
-  }
-  checks.signature = !!matched;
-  if (!matched) {
-    const tried = candidates.length > 1
-      ? ` (tried the supplied key and ${candidates.length - 1} previous key${candidates.length - 1 === 1 ? '' : 's'})`
-      : '';
-    return {
-      verdict: 'FAILED', reason: 'bad_signature', receipt_id: receipt.id,
-      detail: `Signature does not verify against the supplied public key${tried}.`,
-      checks, elapsed_ms: elapsed(),
-    };
-  }
-  if (mandate != null && Number(receipt.amount) > mandate) {
-    return {
-      verdict: 'FAILED', reason: 'mandate_exceeded', receipt_id: receipt.id,
-      detail: `Amount ${receipt.amount} exceeds mandate max ${mandate}.`,
-      checks, elapsed_ms: elapsed(),
-    };
-  }
-  checks.mandate = true;
-  return {
-    verdict: 'VERIFIED', reason: null, receipt_id: receipt.id,
-    verified_with_key: matched.label,
-    detail: `Receipt ${receipt.id} verified offline against the supplied public key` +
-      (matched.label === 'current' ? '' : ` (previous key ${matched.label.slice(0, 12)}…)`) +
-      '. Expiry could not be checked — no passport was supplied (pass --passport for the full check).',
-    checks, elapsed_ms: elapsed(),
-  };
+  return sdk.verifyReceipt(receipt, opts.passport || key, opts);
 }
 
 function printResult(result, asJson) {
@@ -311,12 +196,13 @@ function printResult(result, asJson) {
     : `FAILED (${result.reason})  ${result.receipt_id || ''} — ${result.detail}`;
   console.log(line);
   if (result.verified_with_key) console.log(`  verified with key: ${result.verified_with_key}`);
+  if (result.warning) console.log(`  warning: ${result.warning}`);
   console.log(`  checks: ${Object.entries(result.checks || {})
     .map(([k, v]) => `${k}=${v === null ? 'skipped' : v}`).join(', ')}`);
   console.log(`  elapsed: ${result.elapsed_ms?.toFixed(2)} ms`);
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts.receipt && !opts.passport) failUsage('nothing to verify — pass --receipt and/or --passport');
 
@@ -333,6 +219,16 @@ function main() {
   if (opts.mandate != null && (!Number.isFinite(mandate) || mandate < 0)) {
     failUsage('--mandate must be a non-negative number');
   }
+
+  const numFlag = (name) => {
+    if (opts[name] == null) return undefined;
+    const n = Number(opts[name]);
+    if (!Number.isFinite(n) || n < 0) failUsage(`--${name} must be a non-negative number`);
+    return n;
+  };
+  const maxAgeMinutes = numFlag('max-age-minutes');
+  const maxAgeMs = maxAgeMinutes != null ? maxAgeMinutes * 60 * 1000 : undefined;
+  const highValueCents = numFlag('high-value-cents');
 
   if (opts.revocations) {
     revocations = readJson(opts.revocations, 'revocations');
@@ -387,7 +283,15 @@ function main() {
     }
   }
 
-  const results = receipts.map((receipt) => verifyOne({ receipt, passport, publicKeyPem, mandate, revocations, previousKeys }));
+  const results = [];
+  for (const receipt of receipts) {
+    try {
+      results.push(await verifyOne({ receipt, passport, publicKeyPem, mandate, revocations, previousKeys, maxAgeMs, highValueCents }));
+    } catch (err) {
+      if (err instanceof sdk.VerifyInputError) failUsage(err.message);
+      throw err;
+    }
+  }
   const failed = results.filter((r) => r.verdict !== 'VERIFIED');
   if (opts.json) {
     console.log(JSON.stringify({ verdict: failed.length ? 'FAILED' : 'VERIFIED', results }, null, 2));
@@ -403,4 +307,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { normalisePublicKey, verifyOne, checkReceiptFields, parsePreviousKeys };
+module.exports = { normalisePublicKey, verifyOne, checkReceiptFields: sdk.checkReceiptFields, parsePreviousKeys };
