@@ -1,0 +1,69 @@
+# Production at $100B scale — what would need to be true
+
+Written Dec 8, 2026, after the question: *if potentially hundreds of billions of dollars in transactions depend on this service, what would need to be true to provide highly reliable and fault-tolerant service?*
+
+This is the roadmap from where the product is today — a working single-server backend that proves the cryptography — to a service that stays correct when the network is down, a region is down, a key is compromised, and a million travellers are shopping at once.
+
+## The one principle
+
+**Verification must not depend on us being up.** If a merchant can't reach our server, a traveller's order can't just fail. Everything else follows from that.
+
+- Receipts are self-contained and signed. A merchant verifies offline with the passport's public key — no API call to us.
+- Revocation is a signed list, refreshed regularly and cached locally. A stale list is a warning, not a block, with a freshness bound written down in advance (e.g. list older than 15 minutes: high-value checks must re-check, low-value may proceed).
+- The critical path — verify a receipt — works with zero network calls to us. Our API is for issuance, revocation, and audit. Verification is local.
+
+Already built: `scripts/verify-receipt.js` verifies a receipt offline with no server (`npm run verify:receipt`); `GET /api/revocations` serves an Ed25519-signed revocation list, and receipt export v2 bundles it, so an offline verifier can also know a passport was revoked after a bundle was exported. Tampered revocation lists fail integrity instead of silently passing.
+
+## Where we are vs. where production is
+
+| Area | Today (local head `4a4a33b`, tests 74/74) | Production |
+|---|---|---|
+| Verification | `POST /api/verify`, <100ms in demo; offline script exists | Offline verification is the default path for merchants; API verify is a convenience, not a dependency |
+| Revocation | Signed list, `GET /api/revocations` | List propagates globally in seconds; freshness bound enforced per value tier |
+| Keys | Ed25519, rotation built (`POST /api/passports/:id/rotate`, old receipts still verify via key history) | Private keys never in our DB; holder device / secure enclave, or HSM/KMS; issuer key in HSM with threshold signing — no single person or machine can sign alone |
+| Storage | Single SQLite file | Distributed DB with consensus (Raft/Paxos style), continuous backups, point-in-time recovery, tested restore — RPO minutes, RTO under an hour |
+| Deployment | One Node server, Dockerfile, Render/Fly one-click deploy | Active-active across at least 3 regions, traffic shifting automatically in seconds; stateless verifiers, no session, no local state |
+| Concurrency | Idempotency not yet enforced end-to-end | Every receipt idempotent — retrying a payment can't double-charge; duplicate receipt ID rejected |
+| Audit | Append-only audit trail (`GET /api/audit`, `verified_count`) | Immutable, append-only log; history can't be edited, only corrected by appending; full tracing by receipt ID across merchant, agent, and verifier |
+| Money | Amounts in the API today | Integer cents everywhere, no floating-point money; all clocks synchronized |
+| Abuse | Per-IP (60/min) and per-passport (10/min) rate limits | Load shedding and per-passport / per-merchant limits, so one bad actor can't take down a merchant's checkout; public keys and revocation lists cached at the edge with signed freshness |
+| Observability | Auth failures logged by fingerprint, never the key | Alerting on verification error rate, revocation propagation lag, key rotation failures, audit-log gaps — not just "server is up" |
+| Trust | Demo signing gated off by default (`DEMO_SIGNING=0`) | SOC 2 Type II, regular pen tests, public incident process; data minimization — we store public keys and verdicts, not card numbers, addresses, or shopping history; separation of duties, so no single engineer can issue a passport for themselves and spend |
+
+## SLOs, in writing
+
+- Verification: p95 < 100ms, p99 < 250ms
+- Verification availability: 99.99%
+- Issuance availability: 99.9%
+- Revocation propagation: globally in seconds
+- Capacity: tested at 10x expected peak — Black Friday, a viral drop — before it happens
+
+## Failure modes, decided in advance
+
+| Failure | Answer |
+|---|---|
+| Our API is unreachable | Verify offline from the signed receipt + cached revocation list; proceed per freshness bound |
+| A region is down | Traffic shifts in seconds; any node can verify any receipt |
+| A key is compromised | Pre-written plan, drilled: rotate, revoke, re-issue, notify — not invented during an incident |
+| A receipt is corrupted / tampered | Verification fails closed (`receipt_integrity`); see `npm run demo` |
+| A payment is retried | Idempotent receipt ID — second attempt returns the original, never a second charge |
+| A revocation lands mid-transaction | Freshness bound decides: high value re-checks, low value proceeds with a warning, policy written down first |
+| One merchant / passport misbehaves | Per-merchant and per-passport rate limits isolate it; others unaffected |
+
+Fail closed for high value, fail open with a warning only for low value — and that policy is written down before the incident, not during it.
+
+Chaos testing is part of the routine, not a one-off: regularly kill regions, kill databases, corrupt a receipt, revoke mid-transaction — and prove the system still gives a safe answer.
+
+## Build order
+
+1. **Offline-first verification as the default** — merchant SDK / verifier library around `scripts/verify-receipt.js`, with signed revocation-list caching and the freshness bound. *(Partly built: offline script + signed list exist; the SDK and freshness policy are next.)*
+2. **Revocation propagation** — seconds, globally, with lag measured and alerted on.
+3. **Key custody** — HSM/KMS for the issuer key, threshold signing, routine rotation drills. Holder keys stay on the holder's device.
+4. **Idempotency + immutable audit** — duplicate receipt IDs rejected, audit log tamper-evident.
+5. **Multi-region active-active** — stateless verifiers, replicated registry (strong consistency for revocation, eventual for the rest).
+6. **SLOs, load shedding, chaos testing** — 10x peak load tests, region-kill drills, alerting on the four signals above.
+7. **Compliance** — SOC 2 Type II, pen tests, incident process, data-minimization review.
+
+## Why this matters for Nuitée
+
+Nuitée's VP, Agentic AI role (still open Dec 8, 2026 — remote Europe/US or hybrid Barcelona/Dublin/London/Palma, reports to the CEO) names almost word-for-word the problems this roadmap solves: agent-native APIs to search, book, and manage stays; reliable payments without traditional checkout; safe modify/cancel, handling failures, keeping travellers informed. This document is the answer to "how would you run that in production" — for the Alpha, and for the role.

@@ -12,6 +12,7 @@ const { validateReceiptBody, validateVerifyBody, validatePassportBody, validateR
 const { logAttempt, listAttempts, countAttempts } = require('./audit');
 const { buildRevocationList } = require('./revocations');
 const { listPreviousKeys, rotatePassportKey } = require('./keys');
+const { buildWebhookPayload, deliverWebhook } = require('./webhooks');
 
 const PORT = process.env.PORT || 3000;
 // Demo signing is OFF by default. Set DEMO_SIGNING=1 only for a local
@@ -243,7 +244,7 @@ app.post('/api/passports/:id/sign', requireApiKey, (req, res) => {
 app.post('/api/receipts', requireApiKey, receiptsLimiter, perPassportLimiter, (req, res) => {
   const v = validateReceiptBody(req.body || {});
   if (!v.ok) return res.status(400).json({ error: v.error, detail: v.detail });
-  const { passport_id, action, instruction, merchant, amount, currency, scope, booking_ref } = req.body;
+  const { passport_id, action, instruction, merchant, amount, currency, scope, booking_ref, callback_url } = req.body;
   const passport = getPassport(passport_id);
   if (!passport) return res.status(404).json({ error: 'passport_not_found' });
   // Mandate check before signing anything.
@@ -269,7 +270,17 @@ app.post('/api/receipts', requireApiKey, receiptsLimiter, perPassportLimiter, (r
     id, passport.id, action, booking_ref || null, instruction || '', merchant, Number(amount), currency || 'USD',
     scope || passport.mandate_scope, payload, hash, signature, now,
   );
-  res.status(201).json(db.prepare('SELECT * FROM receipts WHERE id = ?').get(id));
+  const receipt = db.prepare('SELECT * FROM receipts WHERE id = ?').get(id);
+  // Webhook (optional): POST the signed receipt to callback_url, fire
+  // and forget — a slow/down callback must never fail or delay receipt
+  // creation. The payload carries no private keys or API keys; its
+  // authenticity is the receipt's own Ed25519 signature, verifiable
+  // against the passport public_key included in the payload.
+  if (callback_url) {
+    const verification = verifyReceipt({ passport, receipt, previousKeys: listPreviousKeys(db, passport.id) });
+    deliverWebhook(callback_url, buildWebhookPayload({ receipt, passport, verification })).catch(() => {});
+  }
+  res.status(201).json(receipt);
 });
 
 app.get('/api/receipts/:id', (req, res) => {

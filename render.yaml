@@ -1,0 +1,29 @@
+# Render Blueprint — one-click deploy of The Unforkable Self.
+# Deploy → https://render.com/deploy?repo=https://github.com/ynachiket/unforkable-self
+# Render prompts for API_KEYS (sync: false) — never commit a real key.
+# A persistent disk keeps SQLite passports/receipts across deploys;
+# without it, the seeded personas are re-created with fresh keys on restart.
+# Note: Render disks require a paid instance type; on the free plan,
+# remove the `disks` block and accept ephemeral data (fine for a demo).
+services:
+  - type: web
+    name: unforkable-self
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DEMO_SIGNING
+        value: "0"
+      - key: RATE_LIMIT_MAX
+        value: "60"
+      - key: PER_PASSPORT_RATE_LIMIT_MAX
+        value: "10"
+      - key: API_KEYS
+        sync: false
+    disks:
+      - name: unforkable-data
+        mountPath: /app/data
+        sizeGB: 1

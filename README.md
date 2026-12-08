@@ -14,6 +14,8 @@ One person. One agent. One passport that proves — cryptographically — that a
 - **One-command demo** — `npm run demo` spins up a fresh temp DB and walks the whole story: receipt → VERIFIED → tampered amount → FAILED → audit → renew.
 - **Nuitée Alpha prep** — `npm run alpha:seed` creates 10 fictional test travellers (cohort `alpha`, own Ed25519 passports, $1,500 hotel-stay mandate), kept out of the default demo listing; `npm run alpha:cycle` walks one full test stay — book → pay → modify → cancel — each step a signed receipt under one `booking_ref`, each verified through `POST /api/verify`. Runbook: [`docs/ALPHA.md`](docs/ALPHA.md).
 - **Four illustrative personas** seeded on first run — Maya №002, Jay №003, Priya №004, Dario №005. No real person's passport is included.
+- **Receipt webhooks** — pass `callback_url` when creating a receipt and the signed receipt is POSTed to your server (`receipt.created`, Ed25519 signature in `X-Unforkable-Signature`, verifiable against the passport public key in the payload). Fire-and-forget: a slow/down callback never fails receipt creation.
+- **One-click deploy** — `render.yaml` (Deploy to Render button below) and `fly.toml` included; both run the Dockerfile with `DEMO_SIGNING=0` and a persistent volume for SQLite.
 
 ## Quick start
 
@@ -53,6 +55,17 @@ success measures, and what's not included: [`docs/ALPHA.md`](docs/ALPHA.md).
 
 ## Deploy
 
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/ynachiket/unforkable-self)
+
+One-click deploy is via [`render.yaml`](render.yaml) — Render prompts for `API_KEYS` (never committed). For Fly.io, [`fly.toml`](fly.toml) is included; set the key as a secret instead:
+
+```bash
+fly launch --no-deploy   # pick the Dockerfile, do not add a Postgres DB
+fly volumes create unforkable_data --size 1
+fly secrets set API_KEYS="replace-with-a-long-random-key"
+fly deploy
+```
+
 The image is Node 24 slim, `npm ci --omit=dev`, no dev dependencies, and runs as the `node` user. SQLite lives in `/app/data` — mount a volume there, or the seeded personas are re-created with fresh keys on every restart.
 
 **Production env — set these explicitly:**
@@ -84,35 +97,16 @@ Without `-v`, the container still runs, but passports and receipts are lost when
 
 ### Render
 
-Render detects the `Dockerfile` automatically:
+Use the Deploy to Render button above, or the `render.yaml` blueprint in this repo. Render detects the `Dockerfile` automatically:
 
 1. New → Web Service → connect `ynachiket/unforkable-self`
 2. Runtime: **Docker**
-3. Add a persistent disk, mount path `/app/data`
+3. Add a persistent disk, mount path `/app/data` (requires a paid instance type; without it, data is ephemeral)
 4. Environment variables: `DEMO_SIGNING=0`, `RATE_LIMIT_MAX=60`, `API_KEYS="replace-with-a-long-random-key"` (Render sets `PORT` for you)
 
 ### Fly.io
 
-```bash
-fly launch --no-deploy   # pick the Dockerfile, do not add a Postgres DB
-fly volumes create unforkable_data --size 1   # 1 GB is plenty for SQLite
-fly deploy
-```
-
-In `fly.toml`, mount the volume at `/app/data` and set:
-
-```toml
-[env]
-  DEMO_SIGNING = "0"
-  RATE_LIMIT_MAX = "60"
-  API_KEYS = "replace-with-a-long-random-key"
-
-[[mounts]]
-  source = "unforkable_data"
-  destination = "/app/data"
-```
-
-Fly sets `PORT` automatically; the server listens on it.
+`fly.toml` is included — see the commands at the top of the Deploy section. Set `API_KEYS` with `fly secrets set` (never in `fly.toml`). Fly sets `PORT` automatically; the server listens on it.
 
 > **Before any public deploy:** set `API_KEYS` (see Auth below). Without it the API is open — fine locally, not in public.
 
@@ -144,7 +138,7 @@ Full docs: [`docs/API.md`](docs/API.md)
 | `POST` | `/api/passports/:id/renew` | Renew a passport — body `{ "expires_days": 365 }` or `{ "expires_at": "<ISO date>" }`. Revoked passports return `422 revoked` |
 | `POST` | `/api/passports/:id/rotate` | Rotate a passport's keypair — new Ed25519 key, old public key kept in history. Old receipts stay valid; revoked passports return `409 revoked` |
 | `POST` | `/api/passports/:id/sign` | **Demo only, gated:** sign a payload — only when `DEMO_SIGNING=1`, otherwise 403 |
-| `POST` | `/api/receipts` | Create an AP2-style signed receipt — rate-limited, validated |
+| `POST` | `/api/receipts` | Create an AP2-style signed receipt — rate-limited, validated; optional `callback_url` posts the signed receipt to your server |
 | `GET` | `/api/receipts/:id` | One receipt — includes `verified_count` |
 | `GET` | `/api/receipts?passport_id=…` | Receipts for a passport |
 | `GET` | `/api/passports/:id/export` | Export bundle v2 for a verifier — public passport + all receipts + their verification status + the signed revocation list, read-only |
@@ -184,6 +178,17 @@ curl -s -X POST http://localhost:3000/api/verify \
 # → {"verdict":"FAILED","reason":"receipt_integrity","detail":"...hash no longer matches..."}
 ```
 
+## Pricing — planned, not yet charged
+
+No one is billed yet — the Alpha is free for the first partner. The planned model, from the roadmap:
+
+| Plan | Price | What it covers |
+|---|---|---|
+| Sandbox / Alpha | Free | 1 partner, 10 test travellers, book → pay → modify → cancel, all signed |
+| Verification API | $0.02–$0.10 per check | `POST /api/verify` and offline verification, per-check billing |
+| Enterprise Agent Passport | $25–$50 per agent / month | Passports, key rotation, signed revocation list, webhooks, priority support |
+| Consumer Pro | $9 / month | Personal passport, mandate controls, receipt history |
+
 ## Personas (seeded, illustrative — not real people)
 
 | Passport | Holder | Anchor | Mandate |
@@ -199,11 +204,13 @@ curl -s -X POST http://localhost:3000/api/verify \
 npm test
 ```
 
-Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), validation + rate limiting (400 on bad input, 429 after the limit), auth (open when `API_KEYS` is unset, `401 missing_api_key` / `403 invalid_api_key` when set, correct key works, GETs stay public), audit trail (attempts recorded, `verified_count` only on success, failed lookups logged), renewal (extend by days or date, expired passports revived, revoked passports rejected), the Nuitée Alpha seed + booking cycle (10 alpha travellers, idempotent seed, demo personas untouched, alpha excluded from the default listing, book → pay → modify → cancel all verify, tampering one fails, legacy receipts without `booking_ref` still verify), offline verification (a real server receipt verifies with no server, from receipt + passport or from the export bundle or a bare public key in PEM/base64-DER/hex-DER, tampered amount → `receipt_integrity`, wrong key → `bad_signature`, over-mandate → `mandate_exceeded`, expired → `expired`, offline and `POST /api/verify` agree, private keys refused), signed revocation list (empty → signed, revoke → listed with signature that verifies, tampered list fails, offline verifier honours a fresh list even with a stale passport JSON), and the demo script (`npm run demo` prints VERIFIED then FAILED and exits 0).
+Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), validation + rate limiting (400 on bad input, 429 after the limit), auth (open when `API_KEYS` is unset, `401 missing_api_key` / `403 invalid_api_key` when set, correct key works, GETs stay public), audit trail (attempts recorded, `verified_count` only on success, failed lookups logged), renewal (extend by days or date, expired passports revived, revoked passports rejected), the Nuitée Alpha seed + booking cycle (10 alpha travellers, idempotent seed, demo personas untouched, alpha excluded from the default listing, book → pay → modify → cancel all verify, tampering one fails, legacy receipts without `booking_ref` still verify), offline verification (a real server receipt verifies with no server, from receipt + passport or from the export bundle or a bare public key in PEM/base64-DER/hex-DER, tampered amount → `receipt_integrity`, wrong key → `bad_signature`, over-mandate → `mandate_exceeded`, expired → `expired`, offline and `POST /api/verify` agree, private keys refused), signed revocation list (empty → signed, revoke → listed with signature that verifies, tampered list fails, offline verifier honours a fresh list even with a stale passport JSON), key rotation (old receipts stay valid via key history, offline verifier accepts previous keys, revoked passports can't rotate), receipt webhooks (callback URL validation, signed payload delivered with no private keys, 500/unreachable never throws, receipt creation with a bad URL is 400), and the demo script (`npm run demo` prints VERIFIED then FAILED and exits 0).
 
 ## Project layout
 
 ```
+render.yaml     One-click deploy to Render (Docker, persistent disk, API_KEYS prompted)
+fly.toml        Fly.io deploy config (Dockerfile, volume at /app/data, API_KEYS via secrets)
 Dockerfile      Node 24 slim image, data volume at /app/data, DEMO_SIGNING=0
 .dockerignore   Keeps node_modules, data, .git, tests out of the image
 .env.example    Env template — API_KEYS, DEMO_SIGNING, RATE_LIMIT_MAX (no real keys)
@@ -218,6 +225,7 @@ src/
   auth.js       Optional API-key auth (API_KEYS env, X-API-Key header); failures logged without the key
   audit.js      Audit trail: record + list verification attempts
   revocations.js Signed revocation list: issuer key, canonical payload, build + verify
+  webhooks.js   Receipt webhooks: callback URL validation, signed payload, fire-and-forget delivery
   db.js         SQLite (node:sqlite) — passports, receipts, verify_attempts
   crypto.js     Ed25519 keys, canonical payload, SHA-256, sign/verify
   seed.js       The four illustrative personas
@@ -241,6 +249,7 @@ test/
 docs/
   API.md
   ALPHA.md      Nuitée Alpha runbook — sandbox setup, the booking cycle, success measures
+  PRODUCTION.md Production at $100B scale — what would need to be true for highly reliable, fault-tolerant service: offline-first verification, revocation propagation, key custody, SLOs, failure modes, build order
 ```
 
 ## Security notes — read before production

@@ -145,6 +145,20 @@ Server checks mandate / expiry / revocation **before** signing, then:
 
 Returns `201` with the receipt. `422 mandate_exceeded` if amount > mandate max.
 
+### Receipt webhooks — optional `callback_url`
+
+Pass `callback_url` when creating a receipt and the signed receipt is POSTed to your server as soon as it is created:
+
+```json
+{ "passport_id": "maya-002", "action": "book", "merchant": "Shop", "amount": 50,
+  "callback_url": "https://partner.example.com/hooks/receipts" }
+```
+
+- `callback_url` must be `http` or `https`, no embedded credentials, max 2048 chars — anything else is `400 invalid_input`. Production partners should use `https`.
+- Delivery is fire-and-forget (5s timeout): a slow or down callback never fails or delays receipt creation. A non-2xx response or a network error is logged server-side and the receipt still returns `201`.
+- Payload: `{ event: "receipt.created", issued_at, receipt, passport: { id, passport_no, holder, public_key, fingerprint }, verification: { verdict, … } }` — no private keys, no API keys.
+- Authenticity is the receipt's own Ed25519 signature, sent as the `X-Unforkable-Signature` header and in `receipt.signature` — verify it against `passport.public_key` in the payload. `X-Unforkable-Event: receipt.created` names the event.
+
 ### Get one — `GET /api/receipts/:id`
 ### List — `GET /api/receipts?passport_id=maya-002`
 
@@ -188,7 +202,7 @@ All checks run server-side; `elapsed_ms` is measured in the verify function.
 `POST /api/verify`, `POST /api/receipts` and `POST /api/passports/:id/rotate` are rate-limited twice: a global cap of 60 requests/minute per IP per endpoint by default (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS`), plus a per-passport cap of 10 receipt-creation + verify attempts + rotations per minute per passport by default (`PER_PASSPORT_RATE_LIMIT_MAX` / `PER_PASSPORT_RATE_LIMIT_WINDOW_MS`). The per-passport budget is shared across those endpoints, so one passport can't dodge it by switching between them, and a busy passport never blocks the others. Over either limit: `429 { error: "rate_limited", scope: "global" | "per_passport", retry_after_seconds }` with a `Retry-After` header; the per-passport 429 also names the `passport_id`.
 
 Invalid input: `400 { error: "invalid_input", detail: "…" }`.
-Receipts: `action` must be one of `book, pay, modify, cancel, verify, sell`; `amount` must be a finite number > 0 and <= 1000000; `currency` must be a 3-letter uppercase code; `merchant` max 200 chars; `booking_ref` max 100 chars when supplied.
+Receipts: `action` must be one of `book, pay, modify, cancel, verify, sell`; `amount` must be a finite number > 0 and <= 1000000; `currency` must be a 3-letter uppercase code; `merchant` max 200 chars; `booking_ref` max 100 chars when supplied; `callback_url` must be http/https with no credentials when supplied.
 Verify: `amount` must be a finite number if supplied; `receipt_id` / `payload` / `signature` must be strings.
 
 Passports returned by `GET /api/passports` and `GET /api/passports/:id` include `mandate_spent`, `mandate_remaining` (null if no amount cap), `revoked` (boolean), and key-rotation history — `previous_public_keys` (retired public keys, in rotation order), `key_rotation_count`, `key_rotated_at` (null if never rotated) — in addition to the public key fields. No endpoint returns a private key.

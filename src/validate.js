@@ -14,9 +14,11 @@ function isAmount(v) {
 
 const RECEIPT_ACTIONS = new Set(['book', 'pay', 'modify', 'cancel', 'verify', 'sell']);
 
+const { validateCallbackUrl } = require('./webhooks');
+
 function validateReceiptBody(body) {
   if (!body || typeof body !== 'object') return { ok: false, error: 'invalid_input', detail: 'Body must be a JSON object.' };
-  const { passport_id, action, merchant, amount, currency, instruction, scope, booking_ref } = body;
+  const { passport_id, action, merchant, amount, currency, instruction, scope, booking_ref, callback_url } = body;
   if (!isNonEmptyString(passport_id, 100)) return { ok: false, error: 'invalid_input', detail: 'passport_id must be a non-empty string.' };
   if (!isNonEmptyString(action, 50) || !RECEIPT_ACTIONS.has(action)) {
     return { ok: false, error: 'invalid_input', detail: `action must be one of: ${[...RECEIPT_ACTIONS].join(', ')}.` };
@@ -34,6 +36,10 @@ function validateReceiptBody(body) {
   }
   if (booking_ref !== undefined && booking_ref !== null && (typeof booking_ref !== 'string' || booking_ref.length > 100)) {
     return { ok: false, error: 'invalid_input', detail: 'booking_ref must be a string (max 100 chars).' };
+  }
+  if (callback_url !== undefined && callback_url !== null) {
+    const c = validateCallbackUrl(callback_url);
+    if (!c.ok) return { ok: false, error: 'invalid_input', detail: c.detail };
   }
   return { ok: true };
 }
