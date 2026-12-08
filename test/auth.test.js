@@ -9,6 +9,7 @@ const path = require('node:path');
 // instance can be toggled between open and keyed mode in these tests.
 process.env.DB_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'unforkable-auth-')), 'test.db');
 delete process.env.API_KEYS;
+process.env.DEMO_KEY_CUSTODY = '1'; // demo issuer-key custody, throwaway temp DB (PRODUCTION.md step 3)
 const { app } = require('../src/server');
 
 let server, base;

@@ -13,6 +13,7 @@ process.env.DB_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'unforkabl
 process.env.PORT = '0';
 // Lift the per-passport cap so the tests measure rotation, not the limiter.
 process.env.PER_PASSPORT_RATE_LIMIT_MAX = '100';
+process.env.DEMO_KEY_CUSTODY = '1'; // demo issuer-key custody, throwaway temp DB (PRODUCTION.md step 3)
 const { app, db } = require('../src/server');
 
 let server, base;

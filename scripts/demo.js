@@ -13,6 +13,7 @@ process.env.DB_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'unforkabl
 delete process.env.API_KEYS; // demo mode: open, like a fresh local run
 delete process.env.DEMO_SIGNING;
 
+process.env.DEMO_KEY_CUSTODY = '1'; // demo issuer-key custody, throwaway temp DB (PRODUCTION.md step 3)
 const { app } = require('../src/server');
 
 const log = (label, value) => console.log(`  ${label}: ${value}`);

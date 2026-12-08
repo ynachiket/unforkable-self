@@ -2,8 +2,10 @@
 #   fly launch --no-deploy   # pick the Dockerfile, do not add a Postgres DB
 #   fly volumes create unforkable_data --size 1
 #   fly secrets set API_KEYS="replace-with-a-long-random-key"
+#   npm run rotate:issuer-key -- --out /tmp/issuer.pem   # outside the repo
+#   fly secrets set ISSUER_PRIVATE_KEY="$(cat /tmp/issuer.pem)" && rm /tmp/issuer.pem
 #   fly deploy
-# API_KEYS is deliberately NOT set here — it is a secret, set via
+# API_KEYS and ISSUER_PRIVATE_KEY are deliberately NOT set here — they are secrets, set via
 # `fly secrets set`. DEMO_SIGNING stays 0 in production.
 app = "unforkable-self"
 primary_region = "iad"

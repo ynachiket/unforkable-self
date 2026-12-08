@@ -57,12 +57,14 @@ success measures, and what's not included: [`docs/ALPHA.md`](docs/ALPHA.md).
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/ynachiket/unforkable-self)
 
-One-click deploy is via [`render.yaml`](render.yaml) — Render prompts for `API_KEYS` (never committed). For Fly.io, [`fly.toml`](fly.toml) is included; set the key as a secret instead:
+One-click deploy is via [`render.yaml`](render.yaml) — Render prompts for `API_KEYS` and `ISSUER_PRIVATE_KEY` (never committed; the server refuses to start in production without an issuer key). For Fly.io, [`fly.toml`](fly.toml) is included; set the key as a secret instead:
 
 ```bash
 fly launch --no-deploy   # pick the Dockerfile, do not add a Postgres DB
 fly volumes create unforkable_data --size 1
 fly secrets set API_KEYS="replace-with-a-long-random-key"
+npm run rotate:issuer-key -- --out /tmp/issuer.pem   # outside the repo
+fly secrets set ISSUER_PRIVATE_KEY="$(cat /tmp/issuer.pem)" && rm /tmp/issuer.pem
 fly deploy
 ```
 
@@ -76,6 +78,8 @@ The image is Node 24 slim, `npm ci --omit=dev`, no dev dependencies, and runs as
 | `RATE_LIMIT_MAX` | `60` (default, per IP per minute) | Limits `/api/verify` and `/api/receipts`; raise only if a trusted partner needs more |
 | `PER_PASSPORT_RATE_LIMIT_MAX` | `10` (default, per passport per minute) | Shared cap on receipt creation + verify attempts for one passport, across endpoints; a busy passport never blocks the others |
 | `API_KEYS` | **set in production** (comma-separated) | When set, every `POST /api/*` route requires a matching `X-API-Key` header; unset = local/demo mode, open. See Auth below |
+| `ISSUER_PRIVATE_KEY` or `ISSUER_KEY_PATH` | **required in production** (exactly one) | Ed25519 PEM (or path to it) that signs the revocation list. Never stored in the DB, never returned by any API; unreadable → startup fails. Generate with `npm run rotate:issuer-key -- --out <path outside the repo>` |
+| `DEMO_KEY_CUSTODY` | unset | `1` = demo custody: issuer key generated and stored in SQLite, with a warning. Refused when `NODE_ENV=production`. `npm run dev` sets it |
 | `PORT` | set by the platform, or `3000` | The server listens on `PORT` |
 | `DB_PATH` | `/app/data/unforkable.db` | Inside Docker; locally it defaults to `data/unforkable.db` |
 
@@ -89,6 +93,7 @@ docker run -d --name unforkable-self \
   -e DEMO_SIGNING=0 \
   -e RATE_LIMIT_MAX=60 \
   -e API_KEYS="replace-with-a-long-random-key" \
+  -e ISSUER_PRIVATE_KEY="$(cat /path/outside/repo/issuer.pem)" \
   unforkable-self
 # open http://localhost:3000/api/health
 ```
@@ -205,7 +210,7 @@ No one is billed yet — the Alpha is free for the first partner. The planned mo
 npm test
 ```
 
-Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), validation + rate limiting (400 on bad input, 429 after the limit), auth (open when `API_KEYS` is unset, `401 missing_api_key` / `403 invalid_api_key` when set, correct key works, GETs stay public), audit trail (attempts recorded, `verified_count` only on success, failed lookups logged), renewal (extend by days or date, expired passports revived, revoked passports rejected), the Nuitée Alpha seed + booking cycle (10 alpha travellers, idempotent seed, demo personas untouched, alpha excluded from the default listing, book → pay → modify → cancel all verify, tampering one fails, legacy receipts without `booking_ref` still verify), offline verification (a real server receipt verifies with no server, from receipt + passport or from the export bundle or a bare public key in PEM/base64-DER/hex-DER, tampered amount → `receipt_integrity`, wrong key → `bad_signature`, over-mandate → `mandate_exceeded`, expired → `expired`, offline and `POST /api/verify` agree, private keys refused), signed revocation list (empty → signed, revoke → listed with signature that verifies, tampered list fails, offline verifier honours a fresh list even with a stale passport JSON), key rotation (old receipts stay valid via key history, offline verifier accepts previous keys, revoked passports can't rotate), receipt webhooks (callback URL validation, signed payload delivered with no private keys, 500/unreachable never throws, receipt creation with a bad URL is 400), and the demo script (`npm run demo` prints VERIFIED then FAILED and exits 0).
+Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), validation + rate limiting (400 on bad input, 429 after the limit), auth (open when `API_KEYS` is unset, `401 missing_api_key` / `403 invalid_api_key` when set, correct key works, GETs stay public), audit trail (attempts recorded, `verified_count` only on success, failed lookups logged), renewal (extend by days or date, expired passports revived, revoked passports rejected), the Nuitée Alpha seed + booking cycle (10 alpha travellers, idempotent seed, demo personas untouched, alpha excluded from the default listing, book → pay → modify → cancel all verify, tampering one fails, legacy receipts without `booking_ref` still verify), offline verification (a real server receipt verifies with no server, from receipt + passport or from the export bundle or a bare public key in PEM/base64-DER/hex-DER, tampered amount → `receipt_integrity`, wrong key → `bad_signature`, over-mandate → `mandate_exceeded`, expired → `expired`, offline and `POST /api/verify` agree, private keys refused), signed revocation list (empty → signed, revoke → listed with signature that verifies, tampered list fails, offline verifier honours a fresh list even with a stale passport JSON), key rotation (old receipts stay valid via key history, offline verifier accepts previous keys, revoked passports can't rotate), receipt webhooks (callback URL validation, signed payload delivered with no private keys, 500/unreachable never throws, receipt creation with a bad URL is 400), issuer key custody (demo custody refused in production, env key loads and signs, unreadable key fails startup, no API returns a private key, rotation drill succeeds and old lists still verify), threshold signing (any 2 of 3 shares sign, no single share can sign or reveals the key), and the demo script (`npm run demo` prints VERIFIED then FAILED and exits 0).
 
 ## Project layout
 
@@ -219,6 +224,7 @@ scripts/
   demo.js       One-command demo: receipt → VERIFIED → tamper → FAILED → audit → renew
   verify-receipt.js Offline verifier: check a receipt/bundle with no server, DB or private key
   check-revocation-propagation.js  Propagation probe: fetch + verify the signed list, fail if lag > bound
+  rotate-issuer-key.js  Issuer key rotation drill: new key, re-signed list, old lists still verify
   seed-alpha.js Nuitée Alpha seed: 10 fictional test travellers (cohort 'alpha'), idempotent
   alpha-cycle.js Nuitée Alpha booking cycle: book → pay → modify → cancel, each verified
 src/
@@ -226,7 +232,9 @@ src/
   alpha.js      Nuitée Alpha travellers + idempotent seed + the test-stay cycle definition
   auth.js       Optional API-key auth (API_KEYS env, X-API-Key header); failures logged without the key
   audit.js      Audit trail: record + list verification attempts
-  revocations.js Signed revocation list: issuer key, canonical payload, build + verify
+  revocations.js Signed revocation list: canonical payload, build + verify (signs via a KeyStore)
+  keystore.js   Issuer key custody: KeyStore interface, EnvKeyStore, FileKeyStore (demo only)
+  threshold.js  Threshold signing stub: 2-of-3 Shamir split of the demo issuer key, FROST design notes
   webhooks.js   Receipt webhooks: callback URL validation, signed payload, fire-and-forget delivery
   db.js         SQLite (node:sqlite) — passports, receipts, verify_attempts
   crypto.js     Ed25519 keys, canonical payload, SHA-256, sign/verify
@@ -247,6 +255,8 @@ test/
   offline-verify.test.js
   revocations.test.js
   revocation-propagation.test.js
+  keystore.test.js
+  threshold.test.js
   alpha.test.js
   demo.test.js
 docs/

@@ -8,6 +8,7 @@ const path = require('node:path');
 // Run the real server against a temp DB.
 process.env.DB_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'unforkable-export-')), 'test.db');
 process.env.PORT = '0';
+process.env.DEMO_KEY_CUSTODY = '1'; // demo issuer-key custody, throwaway temp DB (PRODUCTION.md step 3)
 const { app } = require('../src/server');
 
 let server, base;

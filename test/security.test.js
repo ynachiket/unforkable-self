@@ -8,6 +8,7 @@ const path = require('node:path');
 // Demo signing is OFF by default — this file asserts that default.
 process.env.DB_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'unforkable-sec-')), 'test.db');
 delete process.env.DEMO_SIGNING;
+process.env.DEMO_KEY_CUSTODY = '1'; // demo issuer-key custody, throwaway temp DB (PRODUCTION.md step 3)
 const { app } = require('../src/server');
 
 let server, base;

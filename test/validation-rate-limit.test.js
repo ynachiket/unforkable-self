@@ -9,6 +9,7 @@ const path = require('node:path');
 process.env.DB_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'unforkable-rl-')), 'test.db');
 process.env.RATE_LIMIT_MAX = '3';
 process.env.RATE_LIMIT_WINDOW_MS = '60000';
+process.env.DEMO_KEY_CUSTODY = '1'; // demo issuer-key custody, throwaway temp DB (PRODUCTION.md step 3)
 const { app } = require('../src/server');
 
 let server, base;

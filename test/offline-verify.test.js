@@ -14,6 +14,7 @@ process.env.PORT = '0';
 // This file issues many receipts for maya-002; lift the per-passport cap
 // so the tests measure the verifier, not the rate limiter.
 process.env.PER_PASSPORT_RATE_LIMIT_MAX = '100';
+process.env.DEMO_KEY_CUSTODY = '1'; // demo issuer-key custody, throwaway temp DB (PRODUCTION.md step 3)
 const { app, db } = require('../src/server');
 const cryptoLib = require('../src/crypto');
 

@@ -14,9 +14,10 @@
     "alpha:cycle": "node scripts/alpha-cycle.js",
     "alpha:seed": "node scripts/seed-alpha.js",
     "check:revocations": "node scripts/check-revocation-propagation.js",
+    "rotate:issuer-key": "node scripts/rotate-issuer-key.js",
     "demo": "node scripts/demo.js",
     "verify:receipt": "node scripts/verify-receipt.js",
-    "dev": "node src/server.js",
+    "dev": "DEMO_KEY_CUSTODY=1 node src/server.js",
     "start": "node src/server.js",
     "test": "node --test test/*.test.js"
   },

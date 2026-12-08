@@ -3,3 +3,7 @@ data/*.db
 data/*.db-journal
 .env
 .DS_Store
+# Issuer / private keys — never commit (PRODUCTION.md step 3)
+*.pem
+*.key
+keys/

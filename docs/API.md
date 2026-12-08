@@ -19,7 +19,7 @@ curl -X POST http://localhost:3000/api/verify \
 
 ## Health
 
-`GET /api/health` → `{ ok, service, passports, receipts, audit_attempts, demo_signing, auth_enabled, time }`
+`GET /api/health` → `{ ok, service, passports, receipts, audit_attempts, demo_signing, auth_enabled, key_custody, time }` — `key_custody` is `{ kind: 'env' | 'file', demo, public_key_fingerprint, ... }`; it never contains key material.
 
 ## Passports
 

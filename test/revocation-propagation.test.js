@@ -14,6 +14,7 @@ process.env.DB_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'unforkabl
 process.env.PORT = '0';
 process.env.PER_PASSPORT_RATE_LIMIT_MAX = '100';
 delete process.env.REVOCATION_MAX_LAG_SECONDS;
+process.env.DEMO_KEY_CUSTODY = '1'; // demo issuer-key custody, throwaway temp DB (PRODUCTION.md step 3)
 const { app, db } = require('../src/server');
 const cryptoLib = require('../src/crypto');
 const { openDb } = require('../src/db');

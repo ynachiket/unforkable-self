@@ -5,9 +5,11 @@
 // without calling our server, but until now it could not know a passport
 // was revoked *after* the bundle was exported. This closes that gap.
 //
-// The server keeps one issuer keypair (generated on first use, stored in
-// SQLite next to the passports — demo custody, same caveat as passport
-// keys: in production the issuer key lives in a KMS/HSM, never in the DB).
+// The list is signed by the issuer key through a KeyStore (src/keystore.js,
+// PRODUCTION.md step 3): EnvKeyStore loads it from ISSUER_KEY_PATH /
+// ISSUER_PRIVATE_KEY and never stores it in the DB; FileKeyStore is the
+// legacy demo custody (keypair generated on first use, stored in SQLite),
+// only allowed with DEMO_KEY_CUSTODY=1 outside production.
 // The list is signed over a canonical payload, so a verifier can check
 // the signature with the embedded public key and know the list itself
 // was not tampered with. The list is a snapshot: it is only as fresh as
@@ -98,8 +100,11 @@ function latestRevocation(db) {
 }
 
 // opts.now (ms or Date) — for tests / deterministic replays.
+// opts.keyStore — the issuer KeyStore that signs. When omitted, falls back
+// to demo FileKeyStore on this db (library callers / legacy tests); the
+// server always passes the keystore chosen by createKeyStoreFromEnv.
 function buildRevocationList(db, cryptoLib, opts = {}) {
-  const key = getOrCreateIssuerKey(db, cryptoLib);
+  const keyStore = opts.keyStore || new (require('./keystore').FileKeyStore)(db, cryptoLib);
   const rows = db.prepare(
     'SELECT sequence, passport_id, revoked_at, issued_at FROM revocations ORDER BY sequence',
   ).all();
@@ -109,14 +114,14 @@ function buildRevocationList(db, cryptoLib, opts = {}) {
   const sequence = entries.length ? entries[entries.length - 1].sequence : 0;
   const issuedAt = new Date(opts.now != null ? opts.now : Date.now()).toISOString();
   const payload = canonicalRevocationPayloadV2(issuedAt, sequence, entries);
-  const signature = cryptoLib.signPayload(key.private_key, payload);
+  const signature = keyStore.sign(payload);
   return {
     format: FORMAT,
     issued_at: issuedAt,
     sequence,
     entries,
     count: entries.length,
-    public_key: key.public_key,
+    public_key: keyStore.publicKey(),
     signature,
   };
 }
@@ -132,9 +137,9 @@ function buildRevocationList(db, cryptoLib, opts = {}) {
 //                                 (edge caches, SDK caches) measure the same
 //                                 formula against the list they hold —
 //                                 scripts/check-revocation-propagation.js.
-function revocationStatus(db, cryptoLib, { now = Date.now(), maxLagSeconds = null } = {}) {
+function revocationStatus(db, cryptoLib, { now = Date.now(), maxLagSeconds = null, keyStore } = {}) {
   const latest = latestRevocation(db);
-  const list = buildRevocationList(db, cryptoLib, { now });
+  const list = buildRevocationList(db, cryptoLib, { now, keyStore });
   const secondsSince = (iso) => Math.max(0, (now - Date.parse(iso)) / 1000);
   const lag = secondsSince(list.issued_at);
   const status = {

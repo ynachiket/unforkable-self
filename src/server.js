@@ -13,12 +13,24 @@ const { logAttempt, listAttempts, countAttempts } = require('./audit');
 const { buildRevocationList, recordRevocation, revocationStatus } = require('./revocations');
 const { listPreviousKeys, rotatePassportKey } = require('./keys');
 const { buildWebhookPayload, deliverWebhook } = require('./webhooks');
+const { createKeyStoreFromEnv } = require('./keystore');
 
 const PORT = process.env.PORT || 3000;
 // Demo signing is OFF by default. Set DEMO_SIGNING=1 only for a local
 // demo/tamper test — never in production. Keys must live on the holder's device.
 const DEMO_SIGNING = process.env.DEMO_SIGNING === '1';
 const db = openDb();
+// Issuer key custody (PRODUCTION.md step 3). Fails loudly at startup if
+// an issuer key is configured but unreadable, if none is configured, or
+// if demo custody is requested in production — never a silent fallback.
+let keyStore;
+try {
+  keyStore = createKeyStoreFromEnv({ db, cryptoLib });
+} catch (err) {
+  console.error(`FATAL: issuer key custody: ${err.message}`);
+  if (require.main === module) process.exit(1);
+  throw err;
+}
 const seeded = seed(db, cryptoLib);
 if (seeded.length) console.log(`Seeded personas: ${seeded.join(', ')}`);
 
@@ -72,7 +84,7 @@ function enrichPassport(row) {
 app.get('/api/health', (req, res) => {
   const passports = db.prepare('SELECT COUNT(*) AS n FROM passports').get().n;
   const receipts = db.prepare('SELECT COUNT(*) AS n FROM receipts').get().n;
-  res.json({ ok: true, service: 'unforkable-self', passports, receipts, audit_attempts: countAttempts(db), demo_signing: DEMO_SIGNING, auth_enabled: isAuthEnabled(), time: new Date().toISOString() });
+  res.json({ ok: true, service: 'unforkable-self', passports, receipts, audit_attempts: countAttempts(db), demo_signing: DEMO_SIGNING, auth_enabled: isAuthEnabled(), key_custody: keyStore.describe(), time: new Date().toISOString() });
 });
 
 // --- Audit trail ---
@@ -89,7 +101,7 @@ app.get('/api/audit', (req, res) => {
 // check it without trusting the server's word. A snapshot: only as fresh
 // as issued_at — fetch a fresh list for high-value checks.
 app.get('/api/revocations', (req, res) => {
-  res.json(buildRevocationList(db, cryptoLib));
+  res.json(buildRevocationList(db, cryptoLib, { keyStore }));
 });
 
 // GET /api/revocations/status — propagation monitoring (PRODUCTION.md
@@ -100,7 +112,7 @@ app.get('/api/revocations', (req, res) => {
 const REVOCATION_MAX_LAG_SECONDS = Number(process.env.REVOCATION_MAX_LAG_SECONDS) > 0
   ? Number(process.env.REVOCATION_MAX_LAG_SECONDS) : 15;
 app.get('/api/revocations/status', (req, res) => {
-  res.json(revocationStatus(db, cryptoLib, { maxLagSeconds: REVOCATION_MAX_LAG_SECONDS }));
+  res.json(revocationStatus(db, cryptoLib, { maxLagSeconds: REVOCATION_MAX_LAG_SECONDS, keyStore }));
 });
 
 // --- Passports ---
@@ -156,7 +168,7 @@ app.get('/api/passports/:id/export', (req, res) => {
     // also know this passport was revoked — without calling the server.
     // A revocation that happens *after* export is not in this snapshot;
     // fetch GET /api/revocations fresh for high-value checks.
-    revocations: buildRevocationList(db, cryptoLib),
+    revocations: buildRevocationList(db, cryptoLib, { keyStore }),
     summary: {
       receipt_count: entries.length,
       verified,
@@ -360,6 +372,6 @@ if (require.main === module) {
   if (!isAuthEnabled()) {
     console.log('WARNING: API_KEYS is not set — POST /api/* routes are open (local/demo mode). Set API_KEYS before any public deploy.');
   }
-  app.listen(PORT, () => console.log(`Unforkable Self listening on http://localhost:${PORT} (demo_signing=${DEMO_SIGNING}, auth_enabled=${isAuthEnabled()})`));
+  app.listen(PORT, () => console.log(`Unforkable Self listening on http://localhost:${PORT} (demo_signing=${DEMO_SIGNING}, auth_enabled=${isAuthEnabled()}, key_custody=${keyStore.kind}${keyStore.demo ? ' DEMO' : ''})`));
 }
-module.exports = { app, db, DEMO_SIGNING, isAuthEnabled };
+module.exports = { app, db, keyStore, DEMO_SIGNING, isAuthEnabled };

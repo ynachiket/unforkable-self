@@ -9,6 +9,7 @@ const { execFile } = require('node:child_process');
 // Run the real server against a temp DB.
 process.env.DB_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'unforkable-alpha-')), 'test.db');
 process.env.PORT = '0';
+process.env.DEMO_KEY_CUSTODY = '1'; // demo issuer-key custody, throwaway temp DB (PRODUCTION.md step 3)
 const { app, db } = require('../src/server');
 const cryptoLib = require('../src/crypto');
 const { ALPHA_BOOKING_REF, ALPHA_COUNT, ALPHA_CYCLE, ALPHA_MERCHANT, ALPHA_TRAVELLERS, seedAlpha } = require('../src/alpha');

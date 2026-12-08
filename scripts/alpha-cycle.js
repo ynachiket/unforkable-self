@@ -19,6 +19,7 @@ delete process.env.API_KEYS; // demo mode: open, like a fresh local run
 delete process.env.DEMO_SIGNING;
 
 const cryptoLib = require('../src/crypto');
+process.env.DEMO_KEY_CUSTODY = '1'; // demo issuer-key custody, throwaway temp DB (PRODUCTION.md step 3)
 const { app, db } = require('../src/server');
 const { ALPHA_BOOKING_REF, ALPHA_CYCLE, ALPHA_MERCHANT, seedAlpha } = require('../src/alpha');
 

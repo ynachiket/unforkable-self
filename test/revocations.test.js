@@ -9,6 +9,7 @@ const { execFileSync } = require('node:child_process');
 // Run the real server against a temp DB.
 process.env.DB_PATH = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'unforkable-revocations-')), 'test.db');
 process.env.PORT = '0';
+process.env.DEMO_KEY_CUSTODY = '1'; // demo issuer-key custody, throwaway temp DB (PRODUCTION.md step 3)
 const { app } = require('../src/server');
 const cryptoLib = require('../src/crypto');
 const { verifyRevocationList, isRevokedInList } = require('../src/revocations');

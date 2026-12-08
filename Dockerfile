@@ -21,6 +21,9 @@ VOLUME ["/app/data"]
 # Production defaults. DEMO_SIGNING is OFF unless explicitly set to 1 —
 # never set it to 1 in production. RATE_LIMIT_MAX is the per-IP,
 # per-minute limit on /api/verify and /api/receipts.
+# The issuer key is NOT baked in: provide ISSUER_PRIVATE_KEY or mount a
+# PEM and set ISSUER_KEY_PATH at run time. With NODE_ENV=production the
+# server refuses to start without one (demo SQLite custody is refused).
 ENV NODE_ENV=production \
     PORT=3000 \
     DEMO_SIGNING=0 \
