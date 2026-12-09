@@ -19,7 +19,14 @@ curl -X POST http://localhost:3000/api/verify \
 
 ## Health
 
-`GET /api/health` → `{ ok, service, passports, receipts, audit_attempts, demo_signing, auth_enabled, key_custody, time }` — `key_custody` is `{ kind: 'env' | 'file', demo, public_key_fingerprint, ... }`; it never contains key material.
+`GET /api/health` — **liveness**. Always `200` while the process answers → `{ ok, status: 'live', service, region, instance_id, db, passports, receipts, audit_attempts, demo_signing, auth_enabled, key_custody, uptime_seconds, time }` — `key_custody` is `{ kind: 'env' | 'file', demo, public_key_fingerprint, ... }`; it never contains key material. DB counts are best-effort: if the DB is down, `db` is `'unavailable'` and the counts are `null` (still `200`, so a DB outage doesn't get a healthy process restarted).
+
+`GET /api/ready` — **readiness**. `200` only when every check passes, `503` otherwise → `{ ready, status: 'ready' | 'not_ready', service, region, instance_id, checks: { db, keystore, revocation_list }, time }`. Each check is `{ ok, elapsed_ms, ... }`, with `error` (code) + `detail` when it fails:
+- `db` — the DB answers a read against the schema.
+- `keystore` — the issuer KeyStore returns its public key and a probe signature verifies against it.
+- `revocation_list` — the signed revocation list can be built from the DB, signed, and verified offline.
+
+Route load-balancer / platform health checks on `/api/ready` (fly.toml and render.yaml do). `region` / `instance_id` come from `REGION` (default `local`) and `INSTANCE_ID` (default `<hostname>-<pid>`); both must match `[A-Za-z0-9._-]{1,64}`.
 
 ## Passports
 
@@ -136,7 +143,7 @@ SDK: `RevocationCache#latestSequence()` is the highest sequence it has seen; the
 ## Audit trail
 
 ### `GET /api/audit?limit=20` / `GET /api/audit?after_id=N&limit=100`
-Every `POST /api/verify` outcome is recorded — including failed lookups (`passport_not_found`, `receipt_not_found`) — with verdict, reason, and `elapsed_ms`. No keys or payloads are stored. Response: `{ attempts: [{ id, passport_id, receipt_id, verdict, reason, elapsed_ms, created_at, prev_hash, entry_hash }], total, verified, failed, chain: { algorithm, genesis_hash, head_id, head_hash, last_issued_id } }`, most recent first. With `after_id`, entries come oldest-first starting after that id (replay / pagination). `limit` defaults to 20, max 100. `GET /api/health` also reports `audit_attempts`.
+Every `POST /api/verify` outcome is recorded — including failed lookups (`passport_not_found`, `receipt_not_found`) — with verdict, reason, and `elapsed_ms`. No keys or payloads are stored. Response: `{ attempts: [{ id, passport_id, receipt_id, verdict, reason, elapsed_ms, created_at, region, instance_id, prev_hash, entry_hash }], total, verified, failed, chain: { algorithm, genesis_hash, head_id, head_hash, last_issued_id } }`, most recent first. With `after_id`, entries come oldest-first starting after that id (replay / pagination). `limit` defaults to 20, max 100. `GET /api/health` also reports `audit_attempts`.
 
 **Tamper-evident (hash chain, `sha256-chain/1`).** `entry_hash = SHA-256(prev_hash + payload)`, where `payload` is the JSON array `[id, passport_id, receipt_id, verdict, reason, elapsed_ms, created_at]` and the first entry's `prev_hash` is 64 zeros. Editing an entry breaks its hash; deleting or reordering breaks the next link and the id sequence; dropping the newest entries is caught against the highest id ever issued (`last_issued_id`). SQLite triggers refuse `UPDATE`/`DELETE` on the log. Corrections are made by appending, never by editing.
 

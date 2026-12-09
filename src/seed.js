@@ -43,6 +43,20 @@ const PERSONAS = [
 function seed(db, cryptoLib) {
   // Count demo-cohort passports only: alpha travellers (cohort 'alpha')
   // must never block the demo seed, and the demo seed must never touch them.
+  // Check-then-insert under one write lock: two instances starting on
+  // the same fresh DB file must not both seed (PRODUCTION.md step 5).
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const created = seedLocked(db, cryptoLib);
+    db.exec('COMMIT');
+    return created;
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* already rolled back */ }
+    throw err;
+  }
+}
+
+function seedLocked(db, cryptoLib) {
   const count = db.prepare("SELECT COUNT(*) AS n FROM passports WHERE cohort = 'demo'").get().n;
   if (count > 0) return [];
   const now = new Date().toISOString();

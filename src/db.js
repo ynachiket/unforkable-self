@@ -9,6 +9,13 @@ const DB_PATH = process.env.DB_PATH || path.join(DATA_DIR, 'unforkable.db');
 function openDb(dbPath = DB_PATH) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
+  // Multi-instance access (PRODUCTION.md step 5): several server
+  // processes may open the same DB file. WAL lets readers proceed while
+  // one writer commits; busy_timeout makes a writer wait for another
+  // instance's write lock instead of failing with SQLITE_BUSY. Set before
+  // the migrations below, which may run concurrently on two instances.
+  db.exec(`PRAGMA busy_timeout = ${Number(process.env.DB_BUSY_TIMEOUT_MS) > 0 ? Number(process.env.DB_BUSY_TIMEOUT_MS) : 5000}`);
+  db.exec('PRAGMA journal_mode = WAL');
   db.exec(`
     CREATE TABLE IF NOT EXISTS passports (
       id TEXT PRIMARY KEY,
@@ -131,6 +138,22 @@ function openDb(dbPath = DB_PATH) {
   if (!auditCols.includes('prev_hash')) db.exec('ALTER TABLE verify_attempts ADD COLUMN prev_hash TEXT');
   if (!auditCols.includes('entry_hash')) db.exec('ALTER TABLE verify_attempts ADD COLUMN entry_hash TEXT');
   require('./audit').backfillChain(db);
+  // Region awareness (step 5): which region / instance wrote each audit
+  // entry. NULL on entries written before this existed; when present they
+  // are covered by entry_hash (src/audit.js entryPayload).
+  if (!auditCols.includes('region')) addColumn(db, 'verify_attempts', 'region TEXT');
+  if (!auditCols.includes('instance_id')) addColumn(db, 'verify_attempts', 'instance_id TEXT');
+  // Shared rate-limit counters (step 5): the per-passport limiter keeps
+  // its fixed-window counters here, not in process memory, so N
+  // instances enforce one limit, not N. See src/rateLimit.js.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS rate_limits (
+      bucket TEXT PRIMARY KEY,
+      window_start INTEGER NOT NULL,
+      count INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start);
+  `);
   // Append-only at the storage layer: UPDATE / DELETE on a chained entry
   // is refused. This stops accidental edits through the app or a stray
   // SQL session; someone who drops the triggers (raw file access) is
@@ -144,6 +167,16 @@ function openDb(dbPath = DB_PATH) {
     BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END;
   `);
   return db;
+}
+
+// ALTER TABLE ADD COLUMN that tolerates losing a race to another
+// instance migrating the same DB file at the same moment.
+function addColumn(db, table, columnDef) {
+  try {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${columnDef}`);
+  } catch (err) {
+    if (!/duplicate column/i.test(err.message)) throw err;
+  }
 }
 
 // Public view: never leak private keys in list/get responses.

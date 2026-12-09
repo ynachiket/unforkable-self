@@ -6,20 +6,33 @@ const cryptoLib = require('./crypto');
 const { openDb, publicPassport } = require('./db');
 const { seed } = require('./seed');
 const { verifyPassport, verifyReceipt } = require('./verify');
-const { createRateLimiter, createPerPassportRateLimiter } = require('./rateLimit');
+const { createRateLimiter, createPerPassportRateLimiter, createSqliteStore } = require('./rateLimit');
 const { requireApiKey, isAuthEnabled } = require('./auth');
 const { validateReceiptBody, validateVerifyBody, validatePassportBody, validateRenewBody } = require('./validate');
-const { logAttempt, listAttempts, countAttempts } = require('./audit');
+const { logAttempt, listAttempts } = require('./audit');
 const { buildRevocationList, recordRevocation, revocationStatus } = require('./revocations');
 const { listPreviousKeys, rotatePassportKey } = require('./keys');
 const { buildWebhookPayload, deliverWebhook } = require('./webhooks');
 const { createKeyStoreFromEnv } = require('./keystore');
 const idempotency = require('./idempotency');
+const { assertSafeStartup } = require('./runtime');
+const { checkReadiness } = require('./health');
 
 const PORT = process.env.PORT || 3000;
 // Demo signing is OFF by default. Set DEMO_SIGNING=1 only for a local
 // demo/tamper test — never in production. Keys must live on the holder's device.
 const DEMO_SIGNING = process.env.DEMO_SIGNING === '1';
+// Startup safety + region identity (PRODUCTION.md step 5): refuses
+// DEMO_SIGNING=1 when NODE_ENV=production, and resolves REGION /
+// INSTANCE_ID (see src/runtime.js). Fails loudly, before touching the DB.
+let runtime;
+try {
+  runtime = assertSafeStartup(process.env);
+} catch (err) {
+  console.error(`FATAL: startup config: ${err.message}`);
+  if (require.main === module) process.exit(1);
+  throw err;
+}
 const db = openDb();
 // Issuer key custody (PRODUCTION.md step 3). Fails loudly at startup if
 // an issuer key is configured but unreadable, if none is configured, or
@@ -52,10 +65,13 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
 // and verify attempts for that passport) — PER_PASSPORT_RATE_LIMIT_MAX /
 // PER_PASSPORT_RATE_LIMIT_WINDOW_MS. A 429 from either carries a `scope`
 // field: 'global' or 'per_passport'.
+// Multi-instance (step 5): per-IP counters are per-process by design
+// (edge concern; up to N x the limit across N instances); per-passport
+// counters live in SQLite so all instances share one limit.
 const verifyLimiter = createRateLimiter();
 const receiptsLimiter = createRateLimiter();
 const rotateLimiter = createRateLimiter();
-const perPassportLimiter = createPerPassportRateLimiter();
+const perPassportLimiter = createPerPassportRateLimiter({ store: createSqliteStore(db) });
 
 function getPassport(id) {
   return db.prepare('SELECT * FROM passports WHERE id = ?').get(id);
@@ -81,11 +97,42 @@ function enrichPassport(row) {
   return pub;
 }
 
-// --- Health ---
+// --- Health (liveness) + readiness ---
+// /api/health is LIVENESS: 200 whenever the process answers. DB counts
+// are best-effort (null + db: 'unavailable' if the DB is down) — a DB
+// outage must not get a healthy process killed. Route traffic on
+// /api/ready instead. See src/health.js.
 app.get('/api/health', (req, res) => {
-  const passports = db.prepare('SELECT COUNT(*) AS n FROM passports').get().n;
-  const receipts = db.prepare('SELECT COUNT(*) AS n FROM receipts').get().n;
-  res.json({ ok: true, service: 'unforkable-self', passports, receipts, audit_attempts: countAttempts(db), demo_signing: DEMO_SIGNING, auth_enabled: isAuthEnabled(), key_custody: keyStore.describe(), time: new Date().toISOString() });
+  let counts;
+  try {
+    counts = {
+      db: 'ok',
+      passports: db.prepare('SELECT COUNT(*) AS n FROM passports').get().n,
+      receipts: db.prepare('SELECT COUNT(*) AS n FROM receipts').get().n,
+      audit_attempts: db.prepare('SELECT COUNT(*) AS n FROM verify_attempts').get().n,
+    };
+  } catch {
+    counts = { db: 'unavailable', passports: null, receipts: null, audit_attempts: null };
+  }
+  let keyCustody;
+  try { keyCustody = keyStore.describe(); } catch { keyCustody = { kind: keyStore.kind, error: 'unavailable' }; }
+  res.json({
+    ok: true, status: 'live', service: 'unforkable-self', region: runtime.region, instance_id: runtime.instance_id,
+    ...counts, demo_signing: DEMO_SIGNING, auth_enabled: isAuthEnabled(), key_custody: keyCustody,
+    uptime_seconds: Math.round(process.uptime()), time: new Date().toISOString(),
+  });
+});
+
+// READINESS: 200 only when the DB is reachable, the issuer keystore can
+// sign, and the revocation list can be built + signed + verified; 503
+// otherwise. Per-check breakdown in `checks`.
+app.get('/api/ready', (req, res) => {
+  const { ready, checks } = checkReadiness({ db, keyStore, cryptoLib });
+  res.set('Cache-Control', 'no-store');
+  res.status(ready ? 200 : 503).json({
+    ready, status: ready ? 'ready' : 'not_ready', service: 'unforkable-self',
+    region: runtime.region, instance_id: runtime.instance_id, checks, time: new Date().toISOString(),
+  });
 });
 
 // --- Audit trail ---
@@ -389,6 +436,7 @@ app.post('/api/verify', requireApiKey, verifyLimiter, perPassportLimiter, (req, 
       passport_id, receipt_id: receipt_id || null,
       verdict: result.verdict, reason: result.reason || null,
       elapsed_ms: result.elapsed_ms,
+      region: runtime.region, instance_id: runtime.instance_id,
     });
     if (result.verdict === 'VERIFIED' && receipt_id) {
       db.prepare('UPDATE receipts SET verified_count = verified_count + 1 WHERE id = ?').run(receipt_id);
@@ -416,6 +464,6 @@ if (require.main === module) {
   if (!isAuthEnabled()) {
     console.log('WARNING: API_KEYS is not set — POST /api/* routes are open (local/demo mode). Set API_KEYS before any public deploy.');
   }
-  app.listen(PORT, () => console.log(`Unforkable Self listening on http://localhost:${PORT} (demo_signing=${DEMO_SIGNING}, auth_enabled=${isAuthEnabled()}, key_custody=${keyStore.kind}${keyStore.demo ? ' DEMO' : ''})`));
+  const server = app.listen(PORT, () => console.log(`Unforkable Self listening on http://localhost:${server.address().port} (region=${runtime.region}, instance_id=${runtime.instance_id}, demo_signing=${DEMO_SIGNING}, auth_enabled=${isAuthEnabled()}, key_custody=${keyStore.kind}${keyStore.demo ? ' DEMO' : ''})`));
 }
-module.exports = { app, db, keyStore, DEMO_SIGNING, isAuthEnabled };
+module.exports = { app, db, keyStore, runtime, DEMO_SIGNING, isAuthEnabled };

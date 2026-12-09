@@ -14,6 +14,7 @@
     "alpha:cycle": "node scripts/alpha-cycle.js",
     "alpha:seed": "node scripts/seed-alpha.js",
     "check:revocations": "node scripts/check-revocation-propagation.js",
+    "check:multi-instance": "node scripts/multi-instance-check.js",
     "rotate:issuer-key": "node scripts/rotate-issuer-key.js",
     "demo": "node scripts/demo.js",
     "verify:audit": "node scripts/verify-audit.js",

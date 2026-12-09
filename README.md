@@ -135,7 +135,8 @@ Full docs: [`docs/API.md`](docs/API.md)
 
 | Method | Route | What it does |
 |---|---|---|
-| `GET` | `/api/health` | Health + counts |
+| `GET` | `/api/health` | Liveness + counts, region, instance_id (always 200 while the process is up) |
+| `GET` | `/api/ready` | Readiness: 200 only if DB, issuer keystore and signed revocation list all check out, else 503 with a per-check breakdown |
 | `GET` | `/api/passports` | List passports (public keys only) |
 | `GET` | `/api/passports/:id` | One passport |
 | `POST` | `/api/passports` | Issue a passport (generates Ed25519 keypair) |

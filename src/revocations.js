@@ -39,7 +39,10 @@ function getOrCreateIssuerKey(db, cryptoLib) {
   if (row) return row;
   const { publicKeyPem, privateKeyPem } = cryptoLib.generateKeypair();
   const now = new Date().toISOString();
-  db.prepare('INSERT INTO issuer_key (id, public_key, private_key, created_at) VALUES (1, ?, ?, ?)')
+  // OR IGNORE: two instances sharing the DB may race to create the demo
+  // key on first use; the loser re-reads the winner's row, so every
+  // instance signs with the same key.
+  db.prepare('INSERT OR IGNORE INTO issuer_key (id, public_key, private_key, created_at) VALUES (1, ?, ?, ?)')
     .run(publicKeyPem, privateKeyPem, now);
   return db.prepare('SELECT * FROM issuer_key WHERE id = 1').get();
 }

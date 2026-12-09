@@ -24,12 +24,19 @@ function sha256Hex(text) {
 
 // Canonical, unambiguous serialisation of the hashed fields (fixed order,
 // JSON-escaped strings, null for absent).
+// Region awareness (PRODUCTION.md step 5): entries written by a
+// region-aware instance also hash [region, instance_id], appended to the
+// array. Entries without them (written before step 5) hash exactly as
+// before, so existing chains keep verifying; on new entries, editing or
+// nulling the region/instance breaks the hash like any other field.
 function entryPayload(e) {
   const n = (v) => (v === undefined ? null : v);
-  return JSON.stringify([
+  const fields = [
     Number(e.id), n(e.passport_id), n(e.receipt_id), n(e.verdict), n(e.reason),
     e.elapsed_ms == null ? null : Number(e.elapsed_ms), n(e.created_at),
-  ]);
+  ];
+  if (e.region != null || e.instance_id != null) fields.push(n(e.region), n(e.instance_id));
+  return JSON.stringify(fields);
 }
 
 function computeEntryHash(prevHash, entry) {
@@ -71,16 +78,16 @@ function appendEntry(db, fields) {
     const entry = { id, ...fields };
     const entryHash = computeEntryHash(prevHash, entry);
     db.prepare(`INSERT INTO verify_attempts
-      (id, passport_id, receipt_id, verdict, reason, elapsed_ms, created_at, prev_hash, entry_hash)
-      VALUES (?,?,?,?,?,?,?,?,?)`).run(
+      (id, passport_id, receipt_id, verdict, reason, elapsed_ms, created_at, region, instance_id, prev_hash, entry_hash)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
       id, entry.passport_id, entry.receipt_id, entry.verdict, entry.reason,
-      entry.elapsed_ms, entry.created_at, prevHash, entryHash,
+      entry.elapsed_ms, entry.created_at, entry.region ?? null, entry.instance_id ?? null, prevHash, entryHash,
     );
     return { id, prev_hash: prevHash, entry_hash: entryHash };
   });
 }
 
-function logAttempt(db, { passport_id, receipt_id, verdict, reason, elapsed_ms }) {
+function logAttempt(db, { passport_id, receipt_id, verdict, reason, elapsed_ms, region, instance_id }) {
   try {
     return appendEntry(db, {
       passport_id: passport_id || null,
@@ -89,6 +96,8 @@ function logAttempt(db, { passport_id, receipt_id, verdict, reason, elapsed_ms }
       reason: reason || null,
       elapsed_ms: elapsed_ms != null ? Number(elapsed_ms) : null,
       created_at: new Date().toISOString(),
+      region: region || null,
+      instance_id: instance_id || null,
     });
   } catch (e) {
     // Audit logging must never break verification itself.
