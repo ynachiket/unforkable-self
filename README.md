@@ -1,8 +1,18 @@
 # The Unforkable Self
 
-Agent Passport verification layer — a fully working backend + frontend, not just a demo page.
+Proof that an AI agent acted for you — signed, verifiable by anyone, copyable by no one.
 
-One person. One agent. One passport that proves — cryptographically — that an agent acted **for you, with your permission**, and leaves a signed receipt anyone can check and no one can copy.
+When an agent shops, books, pays, modifies, or cancels for you, The Unforkable Self proves which agent acted, for whom, and under what mandate — and leaves a signed receipt anyone can verify later, offline.
+
+**Status: working sandbox, not production.** The server is live at https://api.nachitek.com, tests are 157/157, and the production roadmap (offline verification, revocation, key custody, SLOs, chaos testing, compliance) is done. No paying customer yet, no SOC 2 certification, no production deployment — the sandbox runs on a single Mac mini and goes down if it is off. See [`docs/PRODUCTION.md`](docs/PRODUCTION.md) and [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) for what is done and what is honestly marked Not started.
+
+**Try it in 2 minutes:** `npm install && npm start`, then `npm run demo` — receipt → VERIFIED → tamper the amount → FAILED. Or verify a receipt offline with `scripts/verify-receipt.js`, no server needed.
+
+**What it is:** a verification layer for agent commerce, built on open protocols (UCP, Poppy, AP2). Agent Passports, a verification API, signed receipts, a signed revocation list.
+
+**What it is not:** a new agent platform, a blockchain, a token, or a login system. We verify agents — we do not replace them.
+
+**Licence:** Apache 2.0. The code is open. The hosted verification service, the "verified by Unforkable Self" trust mark, and the operational trust record are the business.
 
 ## What it does
 
@@ -294,4 +304,4 @@ Phase 0 prototype → Phase 1 Alpha (Nuitée Connect sandbox, Jan 2027) → Phas
 
 ## License
 
-MIT
+Apache License 2.0 — see [`LICENSE`](LICENSE). Copyright 2026 Nachiket Torwekar.
