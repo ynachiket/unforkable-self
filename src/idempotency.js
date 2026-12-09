@@ -1,4 +1,5 @@
 'use strict';
+const { detectPii, BLOCKED_TYPES } = require('./pii');
 // Idempotent receipt creation (PRODUCTION.md step 4).
 //
 // A client retrying POST /api/receipts with the same Idempotency-Key
@@ -50,6 +51,12 @@ function extractIdempotencyKey(req) {
   if (key === null) return { ok: true, key: null };
   if (!KEY_PATTERN.test(key)) {
     return { ok: false, error: 'invalid_input', detail: 'Idempotency key must be 1-255 printable ASCII characters (no spaces).' };
+  }
+  // Data minimization (step 7): keys are stored for 24h — a card number
+  // or similar used as a key is rejected, never stored.
+  const hit = detectPii(key, { types: BLOCKED_TYPES })[0];
+  if (hit) {
+    return { ok: false, error: 'sensitive_data_rejected', detail: `Idempotency key looks like a ${hit.type.replace(/_/g, ' ')}. Use a random value (e.g. a UUID).` };
   }
   return { ok: true, key };
 }

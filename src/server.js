@@ -276,7 +276,7 @@ app.get('/api/passports/:id/export', (req, res) => {
 
 app.post('/api/passports', requireApiKey, (req, res) => {
   const v = validatePassportBody(req.body || {});
-  if (!v.ok) return res.status(400).json({ error: v.error, detail: v.detail });
+  if (!v.ok) return res.status(400).json({ error: v.error, detail: v.detail, field: v.field, type: v.type });
   const { holder, role, attestor, anchor_type, anchor_detail,
     mandate_max_amount, mandate_scope, mandate_detail, expires_days } = req.body;
   const { publicKeyPem, privateKeyPem } = cryptoLib.generateKeypair();
@@ -367,7 +367,7 @@ app.post('/api/passports/:id/sign', requireApiKey, (req, res) => {
 // --- Receipts (AP2-style) ---
 app.post('/api/receipts', requireApiKey, receiptsLimiter, perPassportLimiter, (req, res) => {
   const v = validateReceiptBody(req.body || {});
-  if (!v.ok) return res.status(400).json({ error: v.error, detail: v.detail });
+  if (!v.ok) return res.status(400).json({ error: v.error, detail: v.detail, field: v.field, type: v.type });
   const { passport_id, action, instruction, merchant, amount, currency, scope, booking_ref, callback_url } = req.body;
   // Idempotency (PRODUCTION.md step 4): same key + same request → the
   // original receipt, nothing re-signed or re-charged; same key + a
@@ -470,7 +470,7 @@ app.post('/api/verify', requireApiKey, verifyLimiter, perPassportLimiter, (req, 
   if (!v.ok) {
     const status = v.error === 'missing_fields' && !req.body?.passport_id ? 400 : 400;
     // Keep the original missing-passport_id shape (400 missing_fields).
-    return res.status(status).json({ error: v.error, detail: v.detail });
+    return res.status(status).json({ error: v.error, detail: v.detail, field: v.field, type: v.type });
   }
   const { passport_id, receipt_id, payload, signature, amount, action } = req.body;
   const passport = getPassport(passport_id);

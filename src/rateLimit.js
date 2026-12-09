@@ -26,6 +26,8 @@
 // A store implements hit(key, now, windowMs) -> { count, windowStart }:
 // atomically count one hit in key's current fixed window.
 
+const { isSafeIdentifier } = require('./validate');
+
 function createMemoryStore() {
   const hits = new Map(); // key -> { count, windowStart }
   return {
@@ -128,6 +130,11 @@ function createPerPassportRateLimiter({ windowMs, max, store } = {}) {
     const passportId = (req.body && typeof req.body.passport_id === 'string' ? req.body.passport_id : null)
       || (req.params && typeof req.params.id === 'string' ? req.params.id : null);
     if (!passportId) return next();
+    // Data minimization (step 7): the bucket key is persisted (rate_limits
+    // table), so only ids that validation would accept become buckets. A
+    // card number / email sent as passport_id passes through to the
+    // validator's 400 (or the route's 404) and is never stored.
+    if (!isSafeIdentifier(passportId)) return next();
     const ok = applyLimit(res, {
       store: backing,
       key: `passport:${passportId}`,
