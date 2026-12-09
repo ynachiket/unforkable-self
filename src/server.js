@@ -17,6 +17,7 @@ const { createKeyStoreFromEnv } = require('./keystore');
 const idempotency = require('./idempotency');
 const { assertSafeStartup } = require('./runtime');
 const { checkReadiness } = require('./health');
+const sloMetrics = require('./metrics');
 
 const PORT = process.env.PORT || 3000;
 // Demo signing is OFF by default. Set DEMO_SIGNING=1 only for a local
@@ -48,13 +49,39 @@ try {
 const seeded = seed(db, cryptoLib);
 if (seeded.length) console.log(`Seeded personas: ${seeded.join(', ')}`);
 
+// SLO metrics + verify load shedding (PRODUCTION.md step 6, src/metrics.js).
+// MAX_CONCURRENT_VERIFY (default 50) caps in-flight POST /api/verify per
+// process; over it → 503 load_shedding + Retry-After. A malformed value
+// fails startup rather than silently becoming the default.
+let metrics;
+let verifyGate;
+try {
+  metrics = sloMetrics.createMetrics({
+    maxConcurrentVerify: sloMetrics.positiveIntFromEnv(process.env, 'MAX_CONCURRENT_VERIFY', sloMetrics.DEFAULT_MAX_CONCURRENT_VERIFY),
+  });
+  verifyGate = sloMetrics.createVerifyGate({
+    metrics,
+    retryAfterSeconds: sloMetrics.positiveIntFromEnv(process.env, 'LOAD_SHED_RETRY_AFTER_SECONDS', sloMetrics.DEFAULT_RETRY_AFTER_SECONDS),
+  });
+} catch (err) {
+  console.error(`FATAL: load shedding config: ${err.message}`);
+  if (require.main === module) process.exit(1);
+  throw err;
+}
+
 const app = express();
+// The verify gate runs before body parsing, auth and the rate limiters:
+// in-flight counting starts at arrival, and a shed request costs almost
+// nothing and consumes no per-IP / per-passport budget.
+app.use(verifyGate);
 app.use(express.json({ limit: '64kb' }));
 // Malformed JSON -> clear 400, not a crash / HTML error page.
 app.use((err, req, res, next) => {
   if (err && err.type === 'entity.parse.failed') {
     return res.status(400).json({ error: 'invalid_json', detail: 'Request body is not valid JSON.' });
   }
+  // Client hung up mid-body: nobody is listening, nothing to log or send.
+  if (err && err.type === 'request.aborted') return res.end();
   return next(err);
 });
 app.use(express.static(path.join(__dirname, '..', 'public')));
@@ -133,6 +160,25 @@ app.get('/api/ready', (req, res) => {
     ready, status: ready ? 'ready' : 'not_ready', service: 'unforkable-self',
     region: runtime.region, instance_id: runtime.instance_id, checks, time: new Date().toISOString(),
   });
+});
+
+// --- SLO metrics (PRODUCTION.md step 6, docs/SLOS.md) ---
+// Prometheus text format, per instance. Verify latency histogram, outcome
+// counters + error rate, shed count, in-flight, revocation lag, uptime.
+// Public like /api/health: counts and timings only, no identifiers.
+app.get('/api/metrics', (req, res) => {
+  let revocation;
+  try {
+    revocation = revocationStatus(db, cryptoLib, { keyStore });
+  } catch (err) {
+    revocation = { error: err.code || 'unavailable' };
+  }
+  res.set('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+  res.set('Cache-Control', 'no-store');
+  res.send(sloMetrics.renderMetrics(metrics, {
+    region: runtime.region, instanceId: runtime.instance_id, uptimeSeconds: process.uptime(),
+    revocation, maxLagSeconds: REVOCATION_MAX_LAG_SECONDS, // defined below; read at request time
+  }));
 });
 
 // --- Audit trail ---
@@ -432,6 +478,7 @@ app.post('/api/verify', requireApiKey, verifyLimiter, perPassportLimiter, (req, 
   // A successful receipt verification also bumps that receipt's
   // verified_count — the tamper test (FAILED) must not.
   const record = (result, status = 200) => {
+    res.locals.verifyVerdict = result.verdict; // for SLO outcome metrics
     logAttempt(db, {
       passport_id, receipt_id: receipt_id || null,
       verdict: result.verdict, reason: result.reason || null,
@@ -466,4 +513,4 @@ if (require.main === module) {
   }
   const server = app.listen(PORT, () => console.log(`Unforkable Self listening on http://localhost:${server.address().port} (region=${runtime.region}, instance_id=${runtime.instance_id}, demo_signing=${DEMO_SIGNING}, auth_enabled=${isAuthEnabled()}, key_custody=${keyStore.kind}${keyStore.demo ? ' DEMO' : ''})`));
 }
-module.exports = { app, db, keyStore, runtime, DEMO_SIGNING, isAuthEnabled };
+module.exports = { app, db, keyStore, runtime, metrics, DEMO_SIGNING, isAuthEnabled };

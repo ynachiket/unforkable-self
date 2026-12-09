@@ -211,7 +211,7 @@ No one is billed yet — the Alpha is free for the first partner. The planned mo
 npm test
 ```
 
-Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), validation + rate limiting (400 on bad input, 429 after the limit), auth (open when `API_KEYS` is unset, `401 missing_api_key` / `403 invalid_api_key` when set, correct key works, GETs stay public), audit trail (attempts recorded, `verified_count` only on success, failed lookups logged), renewal (extend by days or date, expired passports revived, revoked passports rejected), the Nuitée Alpha seed + booking cycle (10 alpha travellers, idempotent seed, demo personas untouched, alpha excluded from the default listing, book → pay → modify → cancel all verify, tampering one fails, legacy receipts without `booking_ref` still verify), offline verification (a real server receipt verifies with no server, from receipt + passport or from the export bundle or a bare public key in PEM/base64-DER/hex-DER, tampered amount → `receipt_integrity`, wrong key → `bad_signature`, over-mandate → `mandate_exceeded`, expired → `expired`, offline and `POST /api/verify` agree, private keys refused), signed revocation list (empty → signed, revoke → listed with signature that verifies, tampered list fails, offline verifier honours a fresh list even with a stale passport JSON), key rotation (old receipts stay valid via key history, offline verifier accepts previous keys, revoked passports can't rotate), receipt webhooks (callback URL validation, signed payload delivered with no private keys, 500/unreachable never throws, receipt creation with a bad URL is 400), issuer key custody (demo custody refused in production, env key loads and signs, unreadable key fails startup, no API returns a private key, rotation drill succeeds and old lists still verify), threshold signing (any 2 of 3 shares sign, no single share can sign or reveals the key), and the demo script (`npm run demo` prints VERIFIED then FAILED and exits 0).
+Covers: Ed25519 sign/verify, verify pass, verify fail on tampered amount, mandate over-limit, expired passport, revoked passport, a full API integration test (issue → receipt → verify → tamper → revoke), security (demo signing off by default, no private-key leaks, mandate remaining), validation + rate limiting (400 on bad input, 429 after the limit), auth (open when `API_KEYS` is unset, `401 missing_api_key` / `403 invalid_api_key` when set, correct key works, GETs stay public), audit trail (attempts recorded, `verified_count` only on success, failed lookups logged), renewal (extend by days or date, expired passports revived, revoked passports rejected), the Nuitée Alpha seed + booking cycle (10 alpha travellers, idempotent seed, demo personas untouched, alpha excluded from the default listing, book → pay → modify → cancel all verify, tampering one fails, legacy receipts without `booking_ref` still verify), offline verification (a real server receipt verifies with no server, from receipt + passport or from the export bundle or a bare public key in PEM/base64-DER/hex-DER, tampered amount → `receipt_integrity`, wrong key → `bad_signature`, over-mandate → `mandate_exceeded`, expired → `expired`, offline and `POST /api/verify` agree, private keys refused), signed revocation list (empty → signed, revoke → listed with signature that verifies, tampered list fails, offline verifier honours a fresh list even with a stale passport JSON), key rotation (old receipts stay valid via key history, offline verifier accepts previous keys, revoked passports can't rotate), receipt webhooks (callback URL validation, signed payload delivered with no private keys, 500/unreachable never throws, receipt creation with a bad URL is 400), issuer key custody (demo custody refused in production, env key loads and signs, unreadable key fails startup, no API returns a private key, rotation drill succeeds and old lists still verify), threshold signing (any 2 of 3 shares sign, no single share can sign or reveals the key), and the demo script (`npm run demo` prints VERIFIED then FAILED and exits 0), SLO metrics + load shedding (`GET /api/metrics` reports the verify latency histogram, outcomes, error rate, revocation lag and uptime; above `MAX_CONCURRENT_VERIFY` verify returns `503 load_shedding` with `Retry-After`, counted, consuming no rate-limit budget), and the chaos suite (`npm run chaos`: kill -9 mid-verify, overload, corrupted receipts, revoke mid-transaction — never a false VERIFIED; see [docs/SLOS.md](docs/SLOS.md)).
 
 ## Project layout
 
@@ -225,6 +225,7 @@ scripts/
   demo.js       One-command demo: receipt → VERIFIED → tamper → FAILED → audit → renew
   verify-receipt.js Offline verifier: check a receipt/bundle with no server, DB or private key
   check-revocation-propagation.js  Propagation probe: fetch + verify the signed list, fail if lag > bound
+  chaos-test.js     Chaos suite (npm run chaos): kill -9 mid-verify, overload, corrupt receipt, revoke mid-transaction
   verify-audit.js   Audit chain replay: fail if any entry was edited, deleted, reordered or truncated
   rotate-issuer-key.js  Issuer key rotation drill: new key, re-signed list, old lists still verify
   seed-alpha.js Nuitée Alpha seed: 10 fictional test travellers (cohort 'alpha'), idempotent
@@ -232,6 +233,7 @@ scripts/
 src/
   server.js     Express app, static frontend, API routes
   alpha.js      Nuitée Alpha travellers + idempotent seed + the test-stay cycle definition
+  metrics.js    SLO metrics (GET /api/metrics, Prometheus text) + verify load shedding (MAX_CONCURRENT_VERIFY)
   auth.js       Optional API-key auth (API_KEYS env, X-API-Key header); failures logged without the key
   audit.js      Audit trail: SHA-256 hash-chained verification attempts, chain replay/verify
   idempotency.js Idempotency keys for receipt creation (per-caller scope, request hash, 24h TTL)
@@ -262,8 +264,11 @@ test/
   threshold.test.js
   alpha.test.js
   demo.test.js
+  slos.test.js
+  chaos.test.js
 docs/
   API.md
+  SLOS.md       Written SLOs, SLIs, metrics, alerting, load-shedding policy, chaos suite
   ALPHA.md      Nuitée Alpha runbook — sandbox setup, the booking cycle, success measures
   PRODUCTION.md Production at $100B scale — what would need to be true for highly reliable, fault-tolerant service: offline-first verification, revocation propagation, key custody, SLOs, failure modes, build order
 ```

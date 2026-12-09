@@ -26,6 +26,8 @@ curl -X POST http://localhost:3000/api/verify \
 - `keystore` — the issuer KeyStore returns its public key and a probe signature verifies against it.
 - `revocation_list` — the signed revocation list can be built from the DB, signed, and verified offline.
 
+`GET /api/metrics` — **SLO metrics**, plain text (Prometheus exposition format), per instance. Verify latency histogram (`unforkable_verify_latency_seconds`, buckets include the 100 ms / 250 ms SLO thresholds exactly), verify outcomes (`unforkable_verify_requests_total{outcome="verified|failed|rejected|error|shed|aborted"}`), `unforkable_verify_error_rate` (`(error + shed) / answered` — FAILED verdicts are correct answers, not errors), `unforkable_verify_shed_total`, in-flight concurrency, `unforkable_revocation_lag_seconds` + the 15 s bound, and `unforkable_uptime_seconds`. Public, no identifiers or keys. Definitions and targets: [SLOS.md](SLOS.md).
+
 Route load-balancer / platform health checks on `/api/ready` (fly.toml and render.yaml do). `region` / `instance_id` come from `REGION` (default `local`) and `INSTANCE_ID` (default `<hostname>-<pid>`); both must match `[A-Za-z0-9._-]{1,64}`.
 
 ## Passports
@@ -237,6 +239,8 @@ All checks run server-side; `elapsed_ms` is measured in the verify function.
 ## Rate limiting & validation
 
 `POST /api/verify`, `POST /api/receipts` and `POST /api/passports/:id/rotate` are rate-limited twice: a global cap of 60 requests/minute per IP per endpoint by default (`RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS`), plus a per-passport cap of 10 receipt-creation + verify attempts + rotations per minute per passport by default (`PER_PASSPORT_RATE_LIMIT_MAX` / `PER_PASSPORT_RATE_LIMIT_WINDOW_MS`). The per-passport budget is shared across those endpoints, so one passport can't dodge it by switching between them, and a busy passport never blocks the others. Over either limit: `429 { error: "rate_limited", scope: "global" | "per_passport", retry_after_seconds }` with a `Retry-After` header; the per-passport 429 also names the `passport_id`.
+
+**Load shedding:** each instance admits at most `MAX_CONCURRENT_VERIFY` (default 50) `POST /api/verify` requests at once. Above that: `503 { error: "load_shedding", detail, retry_after_seconds }` with a `Retry-After` header (`LOAD_SHED_RETRY_AFTER_SECONDS`, default 1). It is not a verdict — retry with jitter, or verify offline with the SDK. Shedding runs before auth and the rate limits, so a shed request consumes no per-IP or per-passport budget; the 429 limits above are unchanged for admitted requests. Shed requests are counted in `GET /api/metrics`.
 
 Invalid input: `400 { error: "invalid_input", detail: "…" }`.
 Receipts: `action` must be one of `book, pay, modify, cancel, verify, sell`; `amount` must be a finite number > 0 and <= 1000000; `currency` must be a 3-letter uppercase code; `merchant` max 200 chars; `booking_ref` max 100 chars when supplied; `callback_url` must be http/https with no credentials when supplied.
